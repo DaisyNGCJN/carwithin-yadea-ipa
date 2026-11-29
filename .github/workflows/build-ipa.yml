@@ -1,0 +1,133 @@
+name: Build CarWithin IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      src:
+        description: "source zip url (empty = use the built-in default)"
+        required: false
+        default: ""
+  push:
+    branches: [main, master]
+    paths:
+      - "TRIGGER.md"
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  DEFAULT_SRC: "https://aka.doubaocdn.com/s/GsQfVcYHym"
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack source
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          if [ -f Tools/generate_project.py ]; then
+            echo "ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          ZIP=$(ls -1 *.zip 2>/dev/null | head -1 || true)
+          URL="${{ github.event.inputs.src }}"
+          if [ -n "$ZIP" ]; then
+            SRC="$GITHUB_WORKSPACE/$ZIP"
+          else
+            [ -n "$URL" ] || URL="$DEFAULT_SRC"
+            echo "Downloading: $URL"
+            curl -fL --retry 5 --retry-delay 3 -o /tmp/source.zip "$URL"
+            SRC=/tmp/source.zip
+          fi
+          file "$SRC"
+          rm -rf /tmp/src && mkdir -p /tmp/src && unzip -q "$SRC" -d /tmp/src
+          ROOT=$(find /tmp/src -maxdepth 3 -name generate_project.py -exec dirname {} \; | head -1)
+          if [ -z "$ROOT" ]; then
+            echo "::error::Tools/generate_project.py not found inside the zip."
+            exit 1
+          fi
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Generate project
+        run: |
+          set -euo pipefail
+          cd "$ROOT"
+          ls -l App/YadeaKeyMap.swift App/YadeaConnection.swift
+          python3 Tools/generate_project.py
+          ls -d TDSCarKit.xcodeproj
+          xcodebuild -version
+
+      - name: Build unsigned
+        run: |
+          set -eo pipefail
+          cd "$ROOT"
+          mkdir -p build
+          set +e
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee build/xcodebuild.log | grep -E "error:|BUILD SUCCEEDED|BUILD FAILED"
+          set -e
+          if grep -q "BUILD SUCCEEDED" build/xcodebuild.log; then
+            echo "build ok"
+          else
+            cp build/xcodebuild.log "$GITHUB_WORKSPACE/out/xcodebuild.log" || true
+            tail -n 60 build/xcodebuild.log || true
+            echo "::error::Build failed, see the xcodebuild.log artifact."
+            exit 1
+          fi
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          cd "$ROOT"
+          APP=$(find build/dd/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          if [ -z "$APP" ]; then
+            echo "::error::No .app produced."
+            exit 1
+          fi
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" || true
+          rm -rf /tmp/ipa && mkdir -p /tmp/ipa/Payload && cp -R "$APP" /tmp/ipa/Payload/
+          cd /tmp/ipa && zip -qry CarWithin-yadea5-unsigned.ipa Payload
+          ls -lh CarWithin-yadea5-unsigned.ipa
+          cp CarWithin-yadea5-unsigned.ipa "$GITHUB_WORKSPACE/out/"
+          cp "$ROOT/build/xcodebuild.log" "$GITHUB_WORKSPACE/out/" || true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/out"
+          TAG="yadea-$(date -u +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" CarWithin-yadea5-unsigned.ipa \
+            --title "CarWithin Yadea 5-inch (unsigned)" \
+            --notes "Unsigned build from GitHub Actions. Sign on device before installing."
+          LINK="${{ github.server_url }}/${{ github.repository }}/releases/download/$TAG/CarWithin-yadea5-unsigned.ipa"
+          echo "### IPA" >> "$GITHUB_STEP_SUMMARY"
+          echo "$LINK" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LOG=""
+          if [ -n "${ROOT:-}" ] && [ -f "$ROOT/build/xcodebuild.log" ]; then LOG="$ROOT/build/xcodebuild.log"; fi
+          [ -n "$LOG" ] || LOG=$(find /tmp/src -maxdepth 4 -name xcodebuild.log 2>/dev/null | head -1 || true)
+          [ -n "$LOG" ] && [ -f "$LOG" ] || exit 0
+          { echo "Build failed. Compile errors:"; echo; echo '```'; grep -E "error:" "$LOG" | head -30 || tail -n 40 "$LOG"; echo '```'; } > /tmp/body.md
+          gh issue create --title "build failed $(date -u +%m%d-%H%M%S)" --body-file /tmp/body.md || true
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          path: out/*
+          if-no-files-found: ignore
