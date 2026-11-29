@@ -2,8 +2,9 @@
 
 编辑本文件并提交即可重新触发构建。
 
-- #1 #2：macos-14 标签已不被支持（秒级 cancelled）
-- #3：macos-latest，connect 被实例方法遮蔽
+- #1 #2：macos-14 已不支持（秒级 cancelled）
+- #3：connect 被实例方法遮蔽
 - #4：加 diag/ 诊断推送
-- #5：成功（但缺 MFi 身份文件）
-- #6：把 1.0.5 包里的 certificate.p7b / leaf.cer / private.x963 嵌入 app bundle
+- #5：成功（缺 MFi 身份文件）
+- #6：嵌入 certificate.p7b / leaf.cer / private.x963 后成功（实车报「报文头不匹配：59 44 4C」）
+- #7：接受 ``YDL`` 与 ``YD<`` 两种报文头（patches/0002-magic-variants.patch）
