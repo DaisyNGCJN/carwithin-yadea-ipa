@@ -1,0 +1,20 @@
+--- a/App/YadeaConnection.swift
++++ b/App/YadeaConnection.swift
+@@ -218,7 +218,7 @@
+             }
+             let result = withUnsafePointer(to: &address) { pointer in
+                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+-                    bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
++                    Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                 }
+             }
+             if result != 0 {
+@@ -237,7 +237,7 @@
+         }
+         let connected = withUnsafePointer(to: &remote) { pointer in
+             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+-                connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
++                Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+             }
+         }
+         guard connected == 0 else {
