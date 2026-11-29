@@ -1,0 +1,6 @@
+download: https://aka.doubaocdn.com/s/GsQfVcYHym
+http=200 size=3547151 time=2.467280
+/tmp/source.zip: Zip archive data, at least v1.0 to extract, compression method=store
+-rw-r--r--  1 runner  wheel  3547151 Nov 29 10:52 /tmp/source.zip
+CarWithin
+ROOT=/tmp/src/CarWithin
