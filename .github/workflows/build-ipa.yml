@@ -63,6 +63,18 @@ jobs:
           echo "ROOT=$ROOT" | tee -a "$L"
           echo "ROOT=$ROOT" >> "$GITHUB_ENV"
 
+      - name: Apply patches
+        run: |
+          set -euo pipefail
+          cd "$ROOT"
+          shopt -s nullglob
+          files=("$GITHUB_WORKSPACE"/patches/*.patch)
+          echo "patch count: ${#files[@]}"
+          for p in "${files[@]}"; do
+            echo "applying $(basename "$p")"
+            patch -p1 -f -i "$p"
+          done
+
       - name: Generate project
         run: |
           set -euo pipefail
@@ -144,13 +156,13 @@ jobs:
           {
             echo "# run $GITHUB_RUN_ID"; echo "ROOT=${ROOT:-unset}"; echo
             echo "## xcodebuild -list"
-            if [ -n "${ROOT:-}" ]; then (cd "$ROOT" && xcodebuild -list -project TDSCarKit.xcodeproj 2>&1 | head -40); fi
+            if [ -n "${ROOT:-}" ]; then (cd "$ROOT" && xcodebuild -list -project TDSCarKit.xcodeproj 2>&1 | head -30); fi
             echo
             echo "## error lines"
             if [ -f "$LB" ]; then grep -n "error:" "$LB" | head -40; fi
             echo
             echo "## log tail"
-            if [ -f "$LB" ]; then tail -n 80 "$LB"; fi
+            if [ -f "$LB" ]; then tail -n 40 "$LB"; fi
             echo
             echo "## out"
             ls -l out 2>/dev/null
