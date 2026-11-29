@@ -18,6 +18,7 @@ permissions:
 env:
   DEFAULT_SRC: "https://aka.doubaocdn.com/s/GsQfVcYHym"
   BUNDLE_ID: "com.hanlinzhou.SameDeviceCarPlayPoC"
+  IDENTITY_IPA: "https://aka.doubaocdn.com/s/J2xwyMX7K9"
 
 jobs:
   build:
@@ -127,6 +128,14 @@ jobs:
             /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
             /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
             /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist"
+            echo "--- embed accessory identity ---"
+            curl -sSL -o /tmp/id.ipa "$IDENTITY_IPA"
+            rm -rf /tmp/id && mkdir -p /tmp/id && unzip -q /tmp/id.ipa -d /tmp/id
+            IDAPP=$(ls -d /tmp/id/Payload/*.app | head -1)
+            for f in certificate.p7b leaf.cer private.x963; do
+              if [ -f "$IDAPP/$f" ]; then cp "$IDAPP/$f" "$APP/$f" && echo "embedded $f"; else echo "missing $f"; fi
+            done
+            echo "--- bundle ---"; ls -l "$APP"
             rm -rf /tmp/ipa && mkdir -p /tmp/ipa/Payload && cp -R "$APP" /tmp/ipa/Payload/
             cd /tmp/ipa && zip -qry CarWithin-yadea5-unsigned.ipa Payload
             ls -lh /tmp/ipa/CarWithin-yadea5-unsigned.ipa
@@ -142,7 +151,7 @@ jobs:
           TAG="yadea-$(date -u +%Y%m%d-%H%M%S)"
           gh release create "$TAG" CarWithin-yadea5-unsigned.ipa \
             --title "CarWithin Yadea 5-inch (unsigned)" \
-            --notes "Unsigned build from GitHub Actions. Sign on device before installing."
+            --notes "Unsigned build from GitHub Actions with the MFi identity embedded from the working 1.0.5 package. Sign on device before installing."
           LINK="${{ github.server_url }}/${{ github.repository }}/releases/download/$TAG/CarWithin-yadea5-unsigned.ipa"
           echo "### IPA" >> "$GITHUB_STEP_SUMMARY"
           echo "$LINK" >> "$GITHUB_STEP_SUMMARY"
