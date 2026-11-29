@@ -18,6 +18,7 @@ permissions:
 
 env:
   DEFAULT_SRC: "https://aka.doubaocdn.com/s/GsQfVcYHym"
+  BUNDLE_ID: "com.hanlinzhou.SameDeviceCarPlayPoC"
 
 jobs:
   build:
@@ -30,7 +31,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/out"
+          L="$GITHUB_WORKSPACE/out/1-unpack.log"
+          : > "$L"
           if [ -f Tools/generate_project.py ]; then
+            echo "using repo source" | tee -a "$L"
             echo "ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
             exit 0
           fi
@@ -38,29 +42,40 @@ jobs:
           URL="${{ github.event.inputs.src }}"
           if [ -n "$ZIP" ]; then
             SRC="$GITHUB_WORKSPACE/$ZIP"
+            echo "zip in repo: $ZIP" | tee -a "$L"
           else
             [ -n "$URL" ] || URL="$DEFAULT_SRC"
-            echo "Downloading: $URL"
-            curl -fL --retry 5 --retry-delay 3 -o /tmp/source.zip "$URL"
+            echo "download: $URL" | tee -a "$L"
+            curl -sSL -o /tmp/source.zip -w 'http=%{http_code} size=%{size_download} time=%{time_total}\n' "$URL" 2>&1 | tee -a "$L"
             SRC=/tmp/source.zip
           fi
-          file "$SRC"
-          rm -rf /tmp/src && mkdir -p /tmp/src && unzip -q "$SRC" -d /tmp/src
-          ROOT=$(find /tmp/src -maxdepth 3 -name generate_project.py -exec dirname {} \; | head -1)
-          if [ -z "$ROOT" ]; then
+          {
+            file "$SRC"
+            ls -l "$SRC"
+            rm -rf /tmp/src && mkdir -p /tmp/src && unzip -q "$SRC" -d /tmp/src
+            ls /tmp/src
+          } >> "$L" 2>&1 || { echo "unpack failed, see log"; tail -n 40 "$L"; exit 1; }
+          F=$(find /tmp/src -maxdepth 3 -name generate_project.py | head -1)
+          ROOT=$(dirname "$(dirname "$F")")
+          if [ -z "$ROOT" ] || [ ! -f "$ROOT/Tools/generate_project.py" ]; then
             echo "::error::Tools/generate_project.py not found inside the zip."
             exit 1
           fi
+          echo "ROOT=$ROOT" | tee -a "$L"
           echo "ROOT=$ROOT" >> "$GITHUB_ENV"
 
       - name: Generate project
         run: |
           set -euo pipefail
+          L="$GITHUB_WORKSPACE/out/2-generate.log"
+          : > "$L"
           cd "$ROOT"
-          ls -l App/YadeaKeyMap.swift App/YadeaConnection.swift
-          python3 Tools/generate_project.py
-          ls -d TDSCarKit.xcodeproj
-          xcodebuild -version
+          ls -l App/YadeaKeyMap.swift App/YadeaConnection.swift App/YadeaProtocol.swift >> "$L" 2>&1
+          {
+            python3 Tools/generate_project.py
+            ls -d TDSCarKit.xcodeproj
+            xcodebuild -version
+          } >> "$L" 2>&1 || { echo "generate/plutil failed"; tail -n 60 "$L"; exit 1; }
 
       - name: Build unsigned
         run: |
@@ -69,34 +84,43 @@ jobs:
           mkdir -p build
           set +e
           xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit -configuration Release \
-            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/dd \
+            -sdk iphoneos -derivedDataPath build/source \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ONLY_ACTIVE_ARCH=NO \
-            build 2>&1 | tee build/xcodebuild.log | grep -E "error:|BUILD SUCCEEDED|BUILD FAILED"
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            build > build/xcodebuild.log 2>&1
+          rc=$?
           set -e
-          if grep -q "BUILD SUCCEEDED" build/xcodebuild.log; then
-            echo "build ok"
-          else
-            cp build/xcodebuild.log "$GITHUB_WORKSPACE/out/xcodebuild.log" || true
-            tail -n 60 build/xcodebuild.log || true
-            echo "::error::Build failed, see the xcodebuild.log artifact."
+          echo "xcodebuild exit=$rc"
+          echo "$rc" > "$GITHUB_WORKSPACE/out/3-build.exit"
+          grep -E "error:|BUILD SUCCEEDED|BUILD FAILED" build/xcodebuild.log | tail -n 40 || true
+          cp build/xcodebuild.log "$GITHUB_WORKSPACE/out/xcodebuild.log" || true
+          if [ "$rc" -ne 0 ] || ! grep -q "BUILD SUCCEEDED" build/xcodebuild.log; then
+            echo "::error::Build failed."
             exit 1
           fi
 
       - name: Package IPA
         run: |
           set -euo pipefail
+          L="$GITHUB_WORKSPACE/out/4-package.log"
+          : > "$L"
           cd "$ROOT"
-          APP=$(find build/dd/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          APP=$(find build/source/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
           if [ -z "$APP" ]; then
+            { echo "no .app found"; find build -maxdepth 4 -name "*.app"; } >> "$L" 2>&1 || true
             echo "::error::No .app produced."
             exit 1
           fi
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" || true
-          rm -rf /tmp/ipa && mkdir -p /tmp/ipa/Payload && cp -R "$APP" /tmp/ipa/Payload/
-          cd /tmp/ipa && zip -qry CarWithin-yadea5-unsigned.ipa Payload
-          ls -lh CarWithin-yadea5-unsigned.ipa
-          cp CarWithin-yadea5-unsigned.ipa "$GITHUB_WORKSPACE/out/"
-          cp "$ROOT/build/xcodebuild.log" "$GITHUB_WORKSPACE/out/" || true
+          {
+            echo "App: $APP"
+            /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+            /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+            /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist"
+            rm -rf /tmp/ipa && mkdir -p /tmp/ipa/Payload && cp -R "$APP" /tmp/ipa/Payload/
+            cd /tmp/ipa && zip -qry CarWithin-yadea5-unsigned.ipa Payload
+            ls -lh /tmp/ipa/CarWithin-yadea5-unsigned.ipa
+            cp /tmp/ipa/CarWithin-yadea5-unsigned.ipa "$GITHUB_WORKSPACE/out/"
+          } >> "$L" 2>&1 || { tail -n 40 "$L"; exit 1; }
 
       - name: Publish release
         env:
@@ -117,12 +141,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          LOG=""
-          if [ -n "${ROOT:-}" ] && [ -f "$ROOT/build/xcodebuild.log" ]; then LOG="$ROOT/build/xcodebuild.log"; fi
-          [ -n "$LOG" ] || LOG=$(find /tmp/src -maxdepth 4 -name xcodebuild.log 2>/dev/null | head -1 || true)
-          [ -n "$LOG" ] && [ -f "$LOG" ] || exit 0
-          { echo "Build failed. Compile errors:"; echo; echo '```'; grep -E "error:" "$LOG" | head -30 || tail -n 40 "$LOG"; echo '```'; } > /tmp/body.md
-          gh issue create --title "build failed $(date -u +%m%d-%H%M%S)" --body-file /tmp/body.md || true
+          set -uo pipefail
+          cd "$GITHUB_WORKSPACE" || exit 0
+          if [ -n "${ROOT:-}" ] && [ -f "$ROOT/build/xcodebuild.log" ]; then
+            cp "$ROOT/build/xcodebuild.log" out/xcodebuild.log 2>/dev/null || true
+          fi
+          {
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "ROOT=${ROOT:-<unset>}"
+            echo "out/:"; ls -l out 2>/dev/null
+            for f in out/1-unpack.log out/2-generate.log out/4-package.log; do
+              [ -f "$f" ] && { echo; echo "## $f"; echo '```'; tail -n 80 "$f" | cut -c1-300; echo '```'; }
+            done
+            if [ -f out/xcodebuild.log ]; then
+              echo; echo "## compile errors"
+              echo '```'
+              grep -E "error:" out/xcodebuild.log | head -40 | cut -c1-300
+              echo '```'
+            fi
+          } > /tmp/body.md 2>&1
+          head -c 55000 /tmp/body.md > /tmp/body2.md
+          gh issue create --title "build failed $(date -u +%m%d-%H%M%S)" --body-file /tmp/body2.md || cat /tmp/body2.md
 
       - name: Upload artifact
         if: always()
