@@ -14,7 +14,6 @@ on:
 
 permissions:
   contents: write
-  issues: write
 
 env:
   DEFAULT_SRC: "https://aka.doubaocdn.com/s/GsQfVcYHym"
@@ -136,32 +135,31 @@ jobs:
           echo "### IPA" >> "$GITHUB_STEP_SUMMARY"
           echo "$LINK" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Report failure
+      - name: Diagnostics
         if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          set -uo pipefail
-          cd "$GITHUB_WORKSPACE" || exit 0
-          if [ -n "${ROOT:-}" ] && [ -f "$ROOT/build/xcodebuild.log" ]; then
-            cp "$ROOT/build/xcodebuild.log" out/xcodebuild.log 2>/dev/null || true
-          fi
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p diag
+          LB="${ROOT:-/nonexistent}/build/xcodebuild.log"
           {
-            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            echo "ROOT=${ROOT:-<unset>}"
-            echo "out/:"; ls -l out 2>/dev/null
-            for f in out/1-unpack.log out/2-generate.log out/4-package.log; do
-              [ -f "$f" ] && { echo; echo "## $f"; echo '```'; tail -n 80 "$f" | cut -c1-300; echo '```'; }
-            done
-            if [ -f out/xcodebuild.log ]; then
-              echo; echo "## compile errors"
-              echo '```'
-              grep -E "error:" out/xcodebuild.log | head -40 | cut -c1-300
-              echo '```'
-            fi
-          } > /tmp/body.md 2>&1
-          head -c 55000 /tmp/body.md > /tmp/body2.md
-          gh issue create --title "build failed $(date -u +%m%d-%H%M%S)" --body-file /tmp/body2.md || cat /tmp/body2.md
+            echo "# run $GITHUB_RUN_ID"; echo "ROOT=${ROOT:-unset}"; echo
+            echo "## xcodebuild -list"
+            if [ -n "${ROOT:-}" ]; then (cd "$ROOT" && xcodebuild -list -project TDSCarKit.xcodeproj 2>&1 | head -40); fi
+            echo
+            echo "## error lines"
+            if [ -f "$LB" ]; then grep -n "error:" "$LB" | head -40; fi
+            echo
+            echo "## log tail"
+            if [ -f "$LB" ]; then tail -n 80 "$LB"; fi
+            echo
+            echo "## out"
+            ls -l out 2>/dev/null
+          } > diag/summary.md 2>&1
+          cp out/1-unpack.log out/2-generate.log out/4-package.log diag/ 2>/dev/null || true
+          git config user.name "actions"; git config user.email "actions@users.noreply.github.com"
+          git add diag || true
+          git commit -m "diag run $GITHUB_RUN_ID" || true
+          git push origin HEAD:main || true
 
       - name: Upload artifact
         if: always()
