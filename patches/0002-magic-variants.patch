@@ -1,0 +1,20 @@
+--- a/App/YadeaProtocol.swift
++++ b/App/YadeaProtocol.swift
+@@ -14,6 +14,8 @@
+     /// 官方 App 的 JPEG 上限（60→35 质量階梯压到这个体积内）。
+     static let maximumJPEGBytes = 245_760
+     static let magic: [UInt8] = [0x59, 0x44, 0x3C]
++    /// 实测有的仪表（YD...ICM 热点那批）回包用的是 "YDL"（59 44 4C），1.0.5 只比对前两字节所以能过。
++    static let magicVariants: [[UInt8]] = [[0x59, 0x44, 0x3C], [0x59, 0x44, 0x4C]]
+ 
+     enum Command: UInt8 {
+         case start = 0x10      // 请求投屏，载荷带分片大小 1434
+@@ -124,7 +126,7 @@
+ 
+     static func readFrame(from socket: TailingSocket, headerTimeout: TimeInterval, bodyTimeout: TimeInterval = 5) throws -> (UInt8, Data) {
+         let header = try socket.readExactly(3, timeout: headerTimeout)
+-        guard header.count == 3, Array(header) == magic else {
++        guard header.count == 3, magicVariants.contains(Array(header)) else {
+             throw TailingError.protocolFailure("雅迪报文头不匹配：\(hex(header))")
+         }
+         let lengthField = try socket.readExactly(4, timeout: bodyTimeout)
