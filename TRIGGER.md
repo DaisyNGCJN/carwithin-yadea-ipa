@@ -8,3 +8,4 @@
 - #5：成功（缺 MFi 身份文件）
 - #6：嵌入 certificate.p7b / leaf.cer / private.x963 后成功（实车报「报文头不匹配：59 44 4C」）
 - #7：接受 ``YDL`` 与 ``YD<`` 两种报文头（patches/0002-magic-variants.patch）
+- #8：连上雅迪热点自动启动本机 CarPlay 并投屏；0x10 握手按次重试；carwithin://yadea-autostart 供快捷指令拉起（patches/0003-yadea-wifi-autostart.patch）

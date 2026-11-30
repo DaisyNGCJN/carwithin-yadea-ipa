@@ -1,0 +1,801 @@
+diff --git a/App/AppDelegate.swift b/App/AppDelegate.swift
+index e228e31..ab9ce06 100644
+--- a/App/AppDelegate.swift
++++ b/App/AppDelegate.swift
+@@ -8,12 +8,19 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+         configuration.delegateClass = SceneDelegate.self
+         return configuration
+     }
++
++    /// 快捷指令的「打开 URL」在冷启动时可能先落到这里（还没有场景）。
++    func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
++        YadeaLaunchIntent.handle(url)
++    }
+ }
+ 
+ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+     var window: UIWindow?
+ 
+     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
++        // 冷启动：URL 比界面先到，YadeaLaunchIntent 会先记下，界面出现后再取。
++        for context in connectionOptions.urlContexts { _ = YadeaLaunchIntent.handle(context.url) }
+         guard let scene = scene as? UIWindowScene else { return }
+         let window = UIWindow(windowScene: scene)
+         let navigation = UINavigationController(rootViewController: ReceiverViewController())
+@@ -27,4 +34,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+         window.makeKeyAndVisible()
+         self.window = window
+     }
++
++    /// 热启动：App 已经在运行时由快捷指令或其他 App 调起。
++    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
++        for context in URLContexts { _ = YadeaLaunchIntent.handle(context.url) }
++    }
+ }
+diff --git a/App/BackgroundKeepAlive.swift b/App/BackgroundKeepAlive.swift
+index 90153aa..d21511b 100644
+--- a/App/BackgroundKeepAlive.swift
++++ b/App/BackgroundKeepAlive.swift
+@@ -84,6 +84,18 @@ final class BackgroundKeepAlive {
+         onLog?(CWL("后台保持已关闭"))
+     }
+ 
++    /// Stops the silent player unless the caller still needs the app to stay resident.
++    /// `keep` is used by the Yadea Wi-Fi auto-start standby: the process must survive a
++    /// finished session to keep watching for the dashboard hotspot.
++    func stopUnlessStandby(_ keep: Bool) {
++        guard isRunning else {
++            if keep { _ = start() }
++            return
++        }
++        guard keep else { stop(); return }
++        onLog?(CWL("后台保持继续运行（雅迪自动启动待命）"))
++    }
++
+     private func revive(reason: String) {
+         guard isRunning else { return }
+         restarts += 1
+diff --git a/App/Info.plist b/App/Info.plist
+index 5b56144..73f490a 100644
+--- a/App/Info.plist
++++ b/App/Info.plist
+@@ -18,6 +18,19 @@
+ 	<string>1.0.6</string>
+ 	<key>CFBundleVersion</key>
+ 	<string>18</string>
++	<key>CFBundleURLTypes</key>
++	<array>
++		<dict>
++			<key>CFBundleTypeRole</key>
++			<string>Editor</string>
++			<key>CFBundleURLName</key>
++			<string>local.tds.carkit.autostart</string>
++			<key>CFBundleURLSchemes</key>
++			<array>
++				<string>carwithin</string>
++			</array>
++		</dict>
++	</array>
+ 	<key>LSRequiresIPhoneOS</key>
+ 	<true/>
+ 	<key>NSAppTransportSecurity</key>
+diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
+index cf4889d..5c30ecd 100644
+--- a/App/ReceiverViewController.swift
++++ b/App/ReceiverViewController.swift
+@@ -219,6 +219,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     private var instrumentAutoStartSuppressed: String?
+     private var instrumentAutoStartGeneration = UUID()
+ 
++    // MARK: 雅迪 Wi-Fi 自动启动
++
++    private static let yadeaAutoStartKey = "yadeaWifiAutoStart"
++    private static let yadeaStandbyKey = "yadeaWifiAutoStartStandby"
++    private let yadeaAutoStartSwitch = UISwitch()
++    private let yadeaStandbySwitch = UISwitch()
++    private let yadeaAutoStartStatus = StatusLabel()
++    private var yadeaProbeBackoffUntil: Date?
++    /// 自动启动要在没有会话时也发现 Wi-Fi 变化，只能靠静音播放让 App 留在后台。
++    private var yadeaStandbyEnabled: Bool { yadeaAutoStartSwitch.isOn && yadeaStandbySwitch.isOn && outputMode == .yadea5 }
++    private var yadeaAutoStartEnabled: Bool { yadeaAutoStartSwitch.isOn && outputMode == .yadea5 }
++
+     /// 春风 5 寸 / 6.2 寸共用地址与端口，只有画面规格不同。
+     private var cfmotoProfile: CfmotoProfile? {
+         switch outputMode {
+@@ -420,6 +432,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     override func viewDidAppear(_ animated: Bool) {
+         super.viewDidAppear(animated)
+         if !running { modeChanged() }
++        // 冷启动时 URL scheme 可能比界面先到，这里补一次消费。
++        yadeaLaunchRequested()
++        updateStandbyResidency()
+         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+             self?.checkForUpdates(manual: false)
+         }
+@@ -884,7 +899,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         }
+         #endif
+         wifiPathMonitor.pathUpdateHandler = { [weak self] _ in
+-            DispatchQueue.main.async { self?.refreshNetworkAddresses() }
++            DispatchQueue.main.async {
++                self?.refreshNetworkAddresses()
++                // 刚连上（或换了一个）Wi-Fi 时不必等下一个 3 秒周期，先把退避清掉再探一次。
++                self?.yadeaProbeBackoffUntil = nil
++                self?.probeInstrumentAutoStart()
++            }
+         }
+         wifiPathMonitor.start(queue: DispatchQueue(label: "CarWithin.wifiPath"))
+         loadIdentity()
+@@ -901,6 +921,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         NotificationCenter.default.addObserver(self, selector: #selector(becameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+         NotificationCenter.default.addObserver(self, selector: #selector(foregrounded), name: UIApplication.willEnterForegroundNotification, object: nil)
+         NotificationCenter.default.addObserver(self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
++        NotificationCenter.default.addObserver(self, selector: #selector(yadeaLaunchRequested),
++                                               name: YadeaLaunchIntent.notification, object: nil)
+         NotificationCenter.default.addObserver(self, selector: #selector(airPlayAudioRouteChanged),
+             name: AVAudioSession.routeChangeNotification, object: nil)
+         updateTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+@@ -1076,8 +1098,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     }
+     @objc private func keepAliveChanged() {
+         UserDefaults.standard.set(keepAliveSwitch.isOn, forKey: "backgroundKeepAlive")
+-        if !keepAliveSwitch.isOn { keepAlive.stop() }
+-        else if running, UIApplication.shared.applicationState == .active { keepAlive.start() }
++        if !keepAliveSwitch.isOn {
++            // 雅迪自动启动开着时，关掉这个开关也不能停掉待命用的静音播放。
++            keepAlive.stopUnlessStandby(yadeaStandbyEnabled)
++        } else if running, UIApplication.shared.applicationState == .active { keepAlive.start() }
+     }
+     @objc private func appearanceChanged() {
+         UserDefaults.standard.set(appearanceControl.selectedSegmentIndex, forKey: "carPlayAppearance")
+@@ -1740,7 +1764,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
+             // Activate while foregrounded, before the virtual CarPlay route is selected.
+             // Waiting until willResignActive can fail to acquire an audio session on CarAudio.
+-            if keepAliveSwitch.isOn { keepAlive.start() }
++            maintainBackgroundAudio()
+             view.endEditing(true)
+             running = true; modeControl.isEnabled = false; setEditing(false)
+             antBMS.recordingVehicleName = headUnitOutput.selectedTitle
+@@ -1778,7 +1802,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         }
+         guard saveSettings(config) else { return }
+         sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
+-        if keepAliveSwitch.isOn { keepAlive.start() }
++        maintainBackgroundAudio()
+         view.endEditing(true)
+         running = true; modeControl.isEnabled = false; setEditing(false)
+         antBMS.recordingVehicleName = headUnitOutput.selectedTitle
+@@ -1819,7 +1843,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+                 try? await Task.sleep(nanoseconds: 500_000_000)
+                 guard !Task.isCancelled, let self else { return }
+                 let address = self.localCarPlayAddress
+-                if let address, address == candidate, UIApplication.shared.applicationState == .active {
++                // 自动启动可能发生在锁屏或后台待命状态，那时没有 active 也要继续启动。
++                let canStart = UIApplication.shared.applicationState == .active || self.yadeaStandbyEnabled
++                if let address, address == candidate, canStart {
+                     self.waitingForNetwork = false
+                     self.modeControl.isEnabled = true
+                     self.setEditing(true)
+@@ -1893,7 +1919,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         sessionHasVehicleButton = false
+         screenAdaptation?.cancel(); screenAdaptation = nil
+         reportedScreen = nil; primaryViewer = nil; pendingRestartReason = nil
+-        pictureInPicture.stop(); keepAlive.stop(); skippedLocalVideo = false
++        pictureInPicture.stop(); keepAlive.stopUnlessStandby(yadeaStandbyEnabled); skippedLocalVideo = false
+         hideFullscreen(); videoActions.isHidden = true; controlBar.isHidden = true
+         displayedVideo = false; didRequestImmediatePiP = false
+         videoSurface.reset(); inlineVideoContainer.isHidden = true
+@@ -1926,11 +1952,34 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         startupHintTask = task
+         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: task)
+     }
+-    private func instrumentAutoStartEndpoint() -> (local: String, target: String, key: String)? {
+-        guard outputMode.cfmoto, let local = ReceiverConfiguration.wifiIPv4Address() else { return nil }
+-        let typed = cfmotoAddressField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+-        guard let target = typed.isEmpty ? PxcConnection.gateway(for: local) : typed else { return nil }
+-        return (local, target, "\(outputMode.rawValue):\(local):\(target)")
++    /// 自动启动要探测的仪表端点。春风按 PXC 探测应答核对，雅迪按控制通道报文核对。
++    private struct AutoStartEndpoint {
++        var local: String
++        var target: String
++        var key: String
++        var yadea: Bool
++        var ssid: String
++    }
++
++    private func instrumentAutoStartEndpoint() -> AutoStartEndpoint? {
++        guard let local = ReceiverConfiguration.wifiIPv4Address() else { return nil }
++        let typed = ssidField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++        // 冷启动（快捷指令）时输入框可能还没填，退回用已保存的预设名，探测才有的判断依据。
++        let ssid = typed.isEmpty ? (WiFiPresetStore.selected()?.ssid ?? "") : typed
++        switch outputMode {
++        case .cfmoto5, .cfmoto62:
++            let typed = cfmotoAddressField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            guard let target = typed.isEmpty ? PxcConnection.gateway(for: local) : typed else { return nil }
++            return AutoStartEndpoint(local: local, target: target,
++                                     key: "\(outputMode.rawValue):\(local):\(target)", yadea: false, ssid: ssid)
++        case .yadea5:
++            let typed = motorcycleAddressField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            let target = typed.isEmpty ? YadeaProtocol.defaultTarget : typed
++            return AutoStartEndpoint(local: local, target: target,
++                                     key: "\(outputMode.rawValue):\(local):\(target)", yadea: true, ssid: ssid)
++        default:
++            return nil
++        }
+     }
+     @objc private func instrumentAutoStartChanged() {
+         UserDefaults.standard.set(instrumentAutoStartSwitch.isOn, forKey: "experimentalInstrumentAutoStart")
+@@ -1938,46 +1987,147 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         instrumentAutoStartSuppressed = nil
+         ensureInstrumentAutoStartTimer()
+     }
++
++    @objc private func yadeaAutoStartChanged() {
++        let defaults = UserDefaults.standard
++        defaults.set(yadeaAutoStartSwitch.isOn, forKey: Self.yadeaAutoStartKey)
++        instrumentAutoStartGeneration = UUID()
++        instrumentAutoStartSuppressed = nil
++        yadeaProbeBackoffUntil = nil
++        yadeaAutoStartStatus.text = yadeaAutoStartSwitch.isOn
++            ? CWL("已开启：连上雅迪仪表 Wi-Fi 后自动启动（当前输出需为「雅迪 5 寸」）")
++            : CWL("已关闭")
++        if yadeaAutoStartSwitch.isOn, outputMode != .yadea5 {
++            yadeaAutoStartStatus.text = CWL("已开启，但当前输出是「{1}」；请先在「输出设置」切到「雅迪 5 寸」", [String(describing: headUnitOutput.selectedTitle)])
++        }
++        updateStandbyResidency()
++        if yadeaAutoStartSwitch.isOn { log(CWL("雅迪自动启动已开启：后台待命 \(yadeaStandbySwitch.isOn ? "开" : "关")")) }
++        probeInstrumentAutoStart()
++    }
++
++    @objc private func yadeaStandbyChanged() {
++        UserDefaults.standard.set(yadeaStandbySwitch.isOn, forKey: Self.yadeaStandbyKey)
++        updateStandbyResidency()
++    }
++
++    /// 没有 CarPlay 会话时也要让 App 活着，否则一进后台就被系统挂起，发现不了仪表热点。
++    private func updateStandbyResidency() {
++        if yadeaStandbyEnabled, !keepAlive.isRunning {
++            if keepAlive.start() { log(CWL("雅迪自动启动：后台待命已开启（静音播放，会增加耗电）")) }
++            else { yadeaAutoStartStatus.text = CWL("后台待命启动失败：系统拒绝了静音播放") }
++        } else if !yadeaStandbyEnabled, !running, keepAlive.isRunning {
++            keepAlive.stop()
++            log(CWL("雅迪自动启动：后台待命已关闭"))
++        }
++        ensureInstrumentAutoStartTimer()
++    }
++
++    /// 会话要在后台继续运行，或雅迪自动启动需要后台待命时，都把静音播放拉起来。
++    private func maintainBackgroundAudio() {
++        guard keepAliveSwitch.isOn || yadeaStandbyEnabled else { return }
++        if !keepAlive.isRunning { keepAlive.start() }
++    }
++
+     private func ensureInstrumentAutoStartTimer() {
+-        guard instrumentAutoStartSwitch.isOn, UIApplication.shared.applicationState == .active else {
++        let active = UIApplication.shared.applicationState == .active
++        // 春风只在前台探测；雅迪在后台待命时也要继续探测，靠静音播放维持进程不被挂起。
++        let wanted = (instrumentAutoStartSwitch.isOn && active) || (yadeaAutoStartEnabled && (active || keepAlive.isRunning))
++        guard wanted else {
+             instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil
+             return
+         }
+         guard instrumentAutoStartTimer == nil else { return }
+-        instrumentAutoStartTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
++        let timer = Timer(timeInterval: YadeaAutoStartProbe.interval, repeats: true) { [weak self] _ in
+             self?.probeInstrumentAutoStart()
+         }
+-    }
+-    private func probeInstrumentAutoStart() {
+-        guard instrumentAutoStartSwitch.isOn, !instrumentAutoStartProbing, !running, !waitingForNetwork,
+-              modeControl.selectedSegmentIndex == 1, identity != nil,
+-              UIApplication.shared.applicationState == .active, presentedViewController == nil,
+-              let endpoint = instrumentAutoStartEndpoint(), endpoint.key != instrumentAutoStartSuppressed else { return }
+-        // Validate all normal start requirements before sending an experimental discovery request.
++        RunLoop.main.add(timer, forMode: .common)
++        instrumentAutoStartTimer = timer
++    }
++    private func probeInstrumentAutoStart(forced: Bool = false) {
++        let foreground = UIApplication.shared.applicationState == .active
++        guard !instrumentAutoStartProbing, !running, !waitingForNetwork,
++              modeControl.selectedSegmentIndex == 1,
++              let endpoint = instrumentAutoStartEndpoint() else { return }
++        if endpoint.yadea {
++            guard forced || yadeaAutoStartEnabled else { return }
++            guard identity != nil else {
++                yadeaAutoStartStatus.text = CWL("未载入 MFi 身份，自动启动不会生效")
++                return
++            }
++        } else {
++            guard instrumentAutoStartSwitch.isOn, foreground, identity != nil else { return }
++        }
++        if !forced {
++            guard endpoint.key != instrumentAutoStartSuppressed else { return }
++            if endpoint.yadea {
++                if let backoff = yadeaProbeBackoffUntil, backoff > Date() { return }
++            } else if presentedViewController != nil {
++                return
++            }
++        }
++        // 正常启动要满足的条件先全部核对完，再去碰仪表。
+         if needsNetworkDetails {
+-            guard !(ssidField.text ?? "").isEmpty, openNetworkSwitch.isOn || !(passwordField.text ?? "").isEmpty else { return }
++            guard !endpoint.ssid.isEmpty, openNetworkSwitch.isOn || !(passwordField.text ?? "").isEmpty else { return }
+         }
+         guard (1...196).contains(Int(channelField.text ?? "") ?? 36) else { return }
+         instrumentAutoStartProbing = true
+         let generation = instrumentAutoStartGeneration
+         DispatchQueue.global(qos: .utility).async { [weak self] in
+-            let verified = PxcAutoStartProbe.verify(localIP: endpoint.local, targetIP: endpoint.target)
++            let outcome: YadeaAutoStartProbe.Outcome
++            if endpoint.yadea {
++                outcome = YadeaAutoStartProbe.probe(localIP: endpoint.local, targetIP: endpoint.target, ssid: endpoint.ssid)
++            } else if PxcAutoStartProbe.verify(localIP: endpoint.local, targetIP: endpoint.target) {
++                outcome = .connected("已核对春风 PXC 探测应答")
++            } else {
++                outcome = .unavailable("春风 PXC 探测无应答")
++            }
+             DispatchQueue.main.async { [weak self] in
+                 guard let self else { return }
+                 self.instrumentAutoStartProbing = false
+-                guard verified, generation == self.instrumentAutoStartGeneration,
+-                      self.instrumentAutoStartSwitch.isOn, !self.running, !self.waitingForNetwork,
++                guard generation == self.instrumentAutoStartGeneration,
++                      !self.running, !self.waitingForNetwork,
+                       self.modeControl.selectedSegmentIndex == 1,
+-                      UIApplication.shared.applicationState == .active, self.presentedViewController == nil,
+                       self.instrumentAutoStartEndpoint()?.key == endpoint.key else { return }
++                guard outcome.isConnected else {
++                    if endpoint.yadea {
++                        self.yadeaProbeBackoffUntil = Date().addingTimeInterval(YadeaAutoStartProbe.retryDelay)
++                        self.yadeaAutoStartStatus.text = CWL("等待仪表：{1}", [String(describing: outcome.detail)])
++                    }
++                    return
++                }
++                if endpoint.yadea {
++                    guard forced || self.yadeaAutoStartEnabled else { return }
++                    self.yadeaAutoStartStatus.text = CWL("已识别仪表（{1}），正在启动 CarPlay…", [String(describing: outcome.detail)])
++                    self.log(CWL("雅迪自动启动：{1}，开始启动本机 CarPlay", [String(describing: outcome.detail)]))
++                    // 后台启动前先把静音播放拉起来，否则会话建立前 App 可能已经被挂起。
++                    if !self.keepAlive.isRunning { _ = self.keepAlive.start() }
++                } else {
++                    guard self.instrumentAutoStartSwitch.isOn,
++                          UIApplication.shared.applicationState == .active,
++                          self.presentedViewController == nil else { return }
++                    self.log("实验自动启动：已核对春风 PXC 探测应答，启动本机 CarPlay")
++                }
+                 self.instrumentAutoStartSuppressed = endpoint.key
+-                self.log("实验自动启动：已核对春风 PXC 探测应答，启动本机 CarPlay")
+                 self.toggleReceiver()
+             }
+         }
+     }
++    /// URL scheme 请求（快捷指令）。不依赖开关：用户显式要求，就按雅迪输出探测一次。
++    @objc private func yadeaLaunchRequested() {
++        guard YadeaLaunchIntent.consume() else { return }
++        guard outputMode == .yadea5 else {
++            yadeaAutoStartStatus.text = CWL("收到启动请求，但当前输出不是「雅迪 5 寸」")
++            log(CWL("收到 carwithin://yadea-autostart 请求，但当前输出不是雅迪 5 寸"))
++            return
++        }
++        yadeaProbeBackoffUntil = nil
++        instrumentAutoStartSuppressed = nil
++        log(CWL("收到 carwithin://yadea-autostart 请求，立即探测仪表"))
++        probeInstrumentAutoStart(forced: true)
++    }
++
+     @objc private func modeChanged() {
+-        ensureInstrumentAutoStartTimer()
++        updateStandbyResidency()
+         if UIDevice.current.userInterfaceIdiom == .phone { modeControl.selectedSegmentIndex = 1 }
+         UserDefaults.standard.set(modeControl.selectedSegmentIndex, forKey: "connectionMode")
+         let local = modeControl.selectedSegmentIndex == 1
+@@ -2048,7 +2198,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     @objc private func willResignActive() {
+         guard running else { return }
+         // Normally already running; retry if foreground activation failed.
+-        if keepAliveSwitch.isOn { keepAlive.start() }
++        maintainBackgroundAudio()
+         if pausesLocalPreviewWhenInactive {
+             receiver.setLocalVideoEnabled(false)
+             skippedLocalVideo = true
+@@ -2069,7 +2219,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         if running { UIApplication.shared.isIdleTimerDisabled = true }
+         resumeLocalVideo()
+         pictureInPicture.sourceMayBeReady()
+-        if running, keepAliveSwitch.isOn { keepAlive.start() }
++        if running { maintainBackgroundAudio() }
+         if let reason = pendingRestartReason {
+             pendingRestartReason = nil
+             restartCarPlay(reason: reason, forPerformance: true)
+@@ -2201,13 +2351,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     }
+     @objc private func backgrounded() {
+         instrumentAutoStartGeneration = UUID()
+-        instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil
++        // 雅迪自动启动要在后台继续探测仪表热点，只有它需要这个定时器留在后台。
++        if !(yadeaAutoStartEnabled && keepAlive.isRunning) {
++            instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil
++        }
+         updateCheckTask?.cancel()
+         receiverBrowser.stop()
+         guard running else { return }
+         // willResignActive may have failed to start it (e.g. the session was busy); try once more
+         // before deciding the session cannot survive in the background.
+-        if keepAliveSwitch.isOn, !keepAlive.isRunning, keepAlive.start() { log(CWL("后台保持在进入后台时重试成功")) }
++        if (keepAliveSwitch.isOn || yadeaStandbyEnabled), !keepAlive.isRunning, keepAlive.start() { log(CWL("后台保持在进入后台时重试成功")) }
+         if canRunInBackground {
+             log(keepAlive.isRunning ? CWL("App 已进入后台，CarPlay 继续运行") : CWL("App 已进入后台，由画中画保持运行"))
+         } else {
+@@ -2250,6 +2403,12 @@ extension ReceiverViewController {
+ 
+         instrumentAutoStartSwitch.isOn = UserDefaults.standard.bool(forKey: "experimentalInstrumentAutoStart")
+         instrumentAutoStartSwitch.addTarget(self, action: #selector(instrumentAutoStartChanged), for: .valueChanged)
++        yadeaAutoStartSwitch.isOn = UserDefaults.standard.bool(forKey: Self.yadeaAutoStartKey)
++        yadeaAutoStartSwitch.addTarget(self, action: #selector(yadeaAutoStartChanged), for: .valueChanged)
++        yadeaStandbySwitch.isOn = UserDefaults.standard.object(forKey: Self.yadeaStandbyKey) as? Bool ?? true
++        yadeaStandbySwitch.addTarget(self, action: #selector(yadeaStandbyChanged), for: .valueChanged)
++        yadeaAutoStartStatus.text = yadeaAutoStartSwitch.isOn
++            ? CWL("已开启：连上雅迪仪表 Wi-Fi 后自动启动") : CWL("已关闭")
+         let defaults = UserDefaults.standard
+         if !defaults.bool(forKey: "didApplyLeftHandDefaultV2") {
+             defaults.set(false, forKey: "rightHandDrive"); defaults.set(true, forKey: "didApplyLeftHandDefaultV2")
+@@ -2412,6 +2571,7 @@ extension ReceiverViewController {
+         UserDefaults.standard.set(ninebot43AddressField.text ?? "", forKey: "ninebot43Address")
+         UserDefaults.standard.set(tailingAddressField.text ?? "", forKey: "tailingAddress")
+         refreshVideoOutputSummary()
++        updateStandbyResidency()
+     }
+     @objc private func zeehoFrameRateChanged() {
+         guard !running else { return }
+@@ -3525,7 +3685,7 @@ extension ReceiverViewController {
+         let automatic = SettingsSection(CWL("仪表自动启动（实验）"), footer: CWL("默认关闭。当前仅支持春风 5/6.2 寸：App 在前台、未运行且不在设置页面时，核对 PXC 投屏探测应答后启动。需先加入仪表 Wi-Fi 并填好本机 CarPlay 网络设置；不是后台唤醒。手动停止后，当前地址不再自动启动，可关闭再开启此开关重试。"), [
+             .control(CWL("检测到春风仪表自动启动"), icon: ("bolt.car.fill", .systemOrange), instrumentAutoStartSwitch)
+         ])
+-        var sections = [automatic, SettingsSection(CWL("实验性功能"), footer: CWL("检查这台 iPhone 是否允许 App 发布本机 iAP2 配件端点（本机 CarPlay 的前提）。CarPlay 运行中不能测试。"), [
++        var sections = [automatic, yadeaAutomaticSection(), SettingsSection(CWL("实验性功能"), footer: CWL("检查这台 iPhone 是否允许 App 发布本机 iAP2 配件端点（本机 CarPlay 的前提）。CarPlay 运行中不能测试。"), [
+             .action(CWL("测试本机传输能力"), icon: ("checkmark.shield.fill", .systemPink), detail: { [unowned self] in self.statusLabel.text }) { [unowned self] in
+                 self.testSameDeviceTransport()
+             }
+@@ -3541,6 +3701,22 @@ extension ReceiverViewController {
+         return sections
+     }
+ 
++    /// 雅迪：连上仪表热点就启动本机 CarPlay 并投屏。
++    private func yadeaAutomaticSection() -> SettingsSection {
++        SettingsSection(CWL("雅迪仪表自动启动（实验）"), footer: CWL("默认关闭。iPhone 加入 YD…ICM 热点后，App 每 3 秒探测一次仪表控制端口 8888，收到雅迪报文即自动启动本机 CarPlay 并投屏；「当前输出」需为「雅迪 5 寸」，MFi 身份沿用随包内置的配件证书。iOS 不允许第三方 App 因 Wi-Fi 连接自启，App 被系统清掉时请配合「快捷指令 → 自动化 → Wi-Fi → 连接到仪表热点 → 打开 URL carwithin://yadea-autostart」。后台待命靠静音播放维持进程，会增加耗电。"), [
++            .control(CWL("连上雅迪 Wi-Fi 自动启动"), icon: ("bolt.car.fill", .systemOrange), yadeaAutoStartSwitch),
++            .control(CWL("后台待命"), icon: ("moon.zzz.fill", .systemIndigo), yadeaStandbySwitch),
++            .info(CWL("当前输出"), headUnitOutput.selectedTitle),
++            .action(CWL("立即探测并启动"), icon: ("dot.radiowaves.left.and.right", .systemBlue),
++                    detail: { [unowned self] in self.yadeaAutoStartStatus.text }) { [unowned self] in
++                self.yadeaProbeBackoffUntil = nil
++                self.instrumentAutoStartSuppressed = nil
++                self.probeInstrumentAutoStart(forced: true)
++            },
++            .note(yadeaAutoStartStatus)
++        ])
++    }
++
+     private func diagnosticsSection() -> SettingsSection {
+         var system = utsname(); uname(&system)
+         let model = withUnsafeBytes(of: &system.machine) {
+diff --git a/App/YadeaAutoStart.swift b/App/YadeaAutoStart.swift
+new file mode 100644
+index 0000000..141c741
+--- /dev/null
++++ b/App/YadeaAutoStart.swift
+@@ -0,0 +1,124 @@
++import Foundation
++
++/// 雅迪仪表 Wi-Fi 自动启动的探针。
++///
++/// 只回答一个问题：当前这块 Wi-Fi 后面是不是雅迪仪表的 8888 控制端口。判断完交给界面层去
++/// 启动本机 CarPlay。这里不碰 CarPlay、不碰 UIKit，方便在命令行里单独验证。
++///
++/// 判断顺序：
++///   1. 本机要有 Wi-Fi 地址，否则仪表根本到不了；
++///   2. TCP 连 8888（雅迪控制端口，官方 App 硬编码 192.168.7.1）；
++///   3. 发一条 `0x1F` 校时帧——这条只带时间戳，不会让仪表开始投屏，官方 App 也是连上就发；
++///   4. 等到一帧以 `YD` 开头的报文就算确认。1.0.5 版只比对前两字节，所以 `YD<`（59 44 3C）
++///      和部分仪表回的 `YDL`（59 44 4C）都算命中；
++///   5. 仪表只在有投屏请求时才回包，静默不等于「不是仪表」，这时退回看 SSID 形态
++///      （`YD` 开头、`ICM` 结尾），两者都对上才认。
++enum YadeaAutoStartProbe {
++    /// 探测间隔。和春风那套保持一致的 3 秒。
++    static let interval: TimeInterval = 3
++    /// 探测失败后的退避，避免在没进热点时每 3 秒白连一次。
++    static let retryDelay: TimeInterval = 12
++    static let connectTimeout: TimeInterval = 0.8
++    static let replyTimeout: TimeInterval = 1.2
++    /// 仪表还没打开投屏页面时，0x10 启动请求会被否定或干脆不回 0x20。自动启动场景下没人盯着屏幕，
++    /// 所以由 YadeaConnection 自己按次数重试，而不是把「连接失败」留给用户去手动重来。
++    static let handshakeAttempts = 8
++    static let handshakeRetryDelay: TimeInterval = 2
++
++    enum Outcome {
++        case connected(String)
++        case unavailable(String)
++
++        var isConnected: Bool {
++            if case .connected = self { return true }
++            return false
++        }
++
++        var detail: String {
++            switch self {
++            case .connected(let text), .unavailable(let text): return text
++            }
++        }
++    }
++
++    /// 官方 App 记在 `YadeaWifiProfile` 里的热点形态：`YD` 开头、`ICM` 结尾，例如 `YD66244ED7ICM`。
++    static func looksLikeDashboardSSID(_ ssid: String) -> Bool {
++        let name = ssid.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
++        guard name.count > 4 else { return false }
++        return name.hasPrefix("YD") && name.hasSuffix("ICM")
++    }
++
++    static func probe(localIP: String, targetIP: String, ssid: String? = nil) -> Outcome {
++        let local = localIP.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !local.isEmpty else { return .unavailable(CWL("本机还没有 Wi-Fi 地址")) }
++        let typed = targetIP.trimmingCharacters(in: .whitespacesAndNewlines)
++        let host = typed.isEmpty ? YadeaProtocol.defaultTarget : typed
++        let endpoint = "\(host):\(YadeaProtocol.controlPort)"
++
++        let socket: TailingSocket
++        do {
++            socket = try TailingSocket.create()
++        } catch {
++            return .unavailable(CWL("创建探测套接字失败：{1}", [String(describing: error.localizedDescription)]))
++        }
++        defer { socket.close() }
++
++        do {
++            try socket.connect(localIP: local, remoteIP: host, port: YadeaProtocol.controlPort, timeout: connectTimeout)
++        } catch {
++            return .unavailable(CWL("{1} 连不上", [String(describing: endpoint)]))
++        }
++
++        // 0x1F 只校准时间，不会让仪表进入投屏；官方 App 连上控制通道后第一件事也是发它。
++        try? socket.write(YadeaProtocol.frame(.time, YadeaProtocol.timePayload()), timeout: connectTimeout)
++
++        do {
++            let (command, payload) = try YadeaProtocol.readFrame(from: socket, headerTimeout: replyTimeout, bodyTimeout: replyTimeout)
++            return .connected(CWL("收到雅迪报文 0x{1}（{2} 字节载荷）", [YadeaProtocol.hexByte(Int(command)), String(payload.count)]))
++        } catch let error as TailingError {
++            if case .timeout = error {
++                if let ssid, looksLikeDashboardSSID(ssid) {
++                    return .connected(CWL("SSID {1} 符合 YD…ICM，且 {2} 已连通", [String(describing: ssid), String(describing: endpoint)]))
++                }
++                return .unavailable(CWL("{1} 已连通但没有报文，SSID 也不像仪表热点", [String(describing: endpoint)]))
++            }
++            return .unavailable(CWL("{1} 的应答不像雅迪报文：{2}", [String(describing: endpoint), String(describing: error.localizedDescription)]))
++        } catch {
++            return .unavailable(CWL("{1} 的应答不像雅迪报文：{2}", [String(describing: endpoint), String(describing: error.localizedDescription)]))
++        }
++    }
++}
++
++/// 外部请求「现在就探测并启动」。快捷指令可以把 `carwithin://yadea-autostart` 挂在
++/// 「连接到 Wi-Fi YD…ICM」这条自动化上，用来覆盖 App 已被系统清掉的情况。
++enum YadeaLaunchIntent {
++    static let scheme = "carwithin"
++    static let host = "yadea-autostart"
++    static let notification = Notification.Name("CarWithin.yadeaAutoStartRequested")
++
++    private static let lock = NSLock()
++    private static var pending = false
++
++    /// 冷启动时 URL 先到、界面后建，所以先记下来，界面出现后再取一次。
++    static func request() {
++        lock.lock(); pending = true; lock.unlock()
++        NotificationCenter.default.post(name: notification, object: nil)
++    }
++
++    @discardableResult
++    static func consume() -> Bool {
++        lock.lock(); defer { lock.unlock() }
++        let value = pending
++        pending = false
++        return value
++    }
++
++    static func handle(_ url: URL) -> Bool {
++        guard url.scheme?.lowercased() == scheme else { return false }
++        let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
++        let target = (url.host ?? path).lowercased()
++        guard target == host else { return false }
++        request()
++        return true
++    }
++}
+diff --git a/App/YadeaConnection.swift b/App/YadeaConnection.swift
+index dacce6c..9378ced 100644
+--- a/App/YadeaConnection.swift
++++ b/App/YadeaConnection.swift
+@@ -25,27 +25,65 @@ final class YadeaConnection: @unchecked Sendable {
+     }
+ 
+     /// 返回仪表给出的画布尺寸（宽, 高）。
++    ///
++    /// 仪表没打开投屏页面时会否定 0x10，或者干脆不回 0x20。自动启动时没人盯着屏幕，
++    /// 所以这里按次数自己重试，而不是把一次「连接失败」丢给用户去手动重启 CarPlay。
+     func start(local: String, target: String) throws -> (Int, Int) {
+         let host = target.isEmpty ? YadeaProtocol.defaultTarget : target
+-        do {
+-            let socket = try connect(local: local, target: host)
+-            condition.lock(); control = socket; condition.unlock()
+-            try socket.write(YadeaProtocol.frame(.time, YadeaProtocol.timePayload()))
+-            try socket.write(YadeaProtocol.frame(.start, YadeaProtocol.startPayload()))
+-            log("雅迪：已发送 0x10 启动请求，等待 0x20 画布参数")
+-            let canvas = try awaitCanvas(socket)
+-            try openUDP(local: local, target: host)
+-            startHeartbeat(socket)
+-            startReader(socket)
+-            log("雅迪：画布 \(canvas.width)×\(canvas.height)，格式=\(canvas.format)，能力=0x\(YadeaProtocol.hexByte(canvas.capability))，仪表最大 FPS=\(canvas.maxFPS)")
+-            if keyMap.isEmpty {
+-                log("雅迪：按一下车把按键，这里会打出行令串，把它填进「仪表按键」里对应动作即可")
++        var lastError: Error?
++        for attempt in 1...YadeaAutoStartProbe.handshakeAttempts {
++            if closed { break }
++            do {
++                let socket = try connect(local: local, target: host)
++                condition.lock(); control = socket; condition.unlock()
++                try socket.write(YadeaProtocol.frame(.time, YadeaProtocol.timePayload()))
++                try socket.write(YadeaProtocol.frame(.start, YadeaProtocol.startPayload()))
++                log("雅迪：已发送 0x10 启动请求（第 \(attempt)/\(YadeaAutoStartProbe.handshakeAttempts) 次），等待 0x20 画布参数")
++                let canvas = try awaitCanvas(socket)
++                try openUDP(local: local, target: host)
++                startHeartbeat(socket)
++                startReader(socket)
++                log("雅迪：画布 \(canvas.width)×\(canvas.height)，格式=\(canvas.format)，能力=0x\(YadeaProtocol.hexByte(canvas.capability))，仪表最大 FPS=\(canvas.maxFPS)")
++                if keyMap.isEmpty {
++                    log("雅迪：按一下车把按键，这里会打出行令串，把它填进「仪表按键」里对应动作即可")
++                }
++                return (canvas.width, canvas.height)
++            } catch {
++                lastError = error
++                dropSession()
++                if closed || attempt >= YadeaAutoStartProbe.handshakeAttempts {
++                    close()
++                    throw error
++                }
++                log("雅迪：第 \(attempt) 次握手未完成（\(error.localizedDescription)），\(Int(YadeaAutoStartProbe.handshakeRetryDelay)) 秒后重试；请在仪表上打开投屏页面")
++                waitBeforeRetry()
+             }
+-            return (canvas.width, canvas.height)
+-        } catch {
+-            close()
+-            throw error
+         }
++        close()
++        throw lastError ?? TailingError.closed
++    }
++
++    /// 重试前的等待；期间用户手动停止投屏就立刻收手。
++    private func waitBeforeRetry() {
++        var remaining = YadeaAutoStartProbe.handshakeRetryDelay
++        while remaining > 0, !closed {
++            let slice = min(0.2, remaining)
++            Thread.sleep(forTimeInterval: slice)
++            remaining -= slice
++        }
++    }
++
++    /// 丢掉这次握手用的连接，但不发 NAV_END/0x13：仪表还没开始投屏，不必告诉它停止。
++    private func dropSession() {
++        condition.lock()
++        let socket = control
++        let descriptor = udp
++        control = nil
++        udp = -1
++        condition.unlock()
++        heartbeat?.cancel(); heartbeat = nil
++        socket?.close()
++        if descriptor >= 0 { _ = Darwin.close(descriptor) }
+     }
+ 
+     func write(_ jpeg: Data) throws {
+diff --git a/README.zh-CN.md b/README.zh-CN.md
+index d208672..f7107e6 100644
+--- a/README.zh-CN.md
++++ b/README.zh-CN.md
+@@ -139,6 +139,14 @@ iPhone 加入仪表 Wi-Fi，选择同名 Wi-Fi 预设，在「当前输出」选
+ 
+ 已在本台仪表确认出画和锁屏后恢复更新。锁屏时解码器可能短暂失效，App 会从关键帧重建并继续投屏，切换时可能短暂停顿。持续长播、反复锁屏、异常断网及其他仪表尚未逐项验证。
+ 
++### 雅迪 5 寸
++
++1. iPhone 加入仪表热点（`YD` 开头、`ICM` 结尾），在「Wi-Fi 与网络」保存同名预设；密码由官方 App 经蓝牙下发，这里填同一个。
++2. 在「当前输出」选择「雅迪 5 寸」。仪表 IP 默认 `192.168.7.1`，可在「输出设置」修改。
++3. 启动本机 CarPlay。控制通道走 TCP 8888（`YD<` 报文），画面走 UDP 8889；仪表在 `0x20` 里回报的画布尺寸优先，默认按 800×480 JPEG、最高 10 FPS 输出。
++
++想让手机靠近车辆、连上热点后自动启动，打开「设置 → 诊断与实验 → 雅迪仪表自动启动」，详见[实现说明](docs/YADEA-AUTOSTART.md)。App 每 3 秒核对一次仪表报文，确认后自动启动本机 CarPlay 并投屏，MFi 身份沿用随包内置的配件证书。iOS 不允许第三方 App 因 Wi-Fi 连接自启：App 被系统清掉时需要配合 `carwithin://yadea-autostart` 和一条快捷指令自动化。
++
+ ### 春风 5 寸与 6.2 寸仪表
+ 
+ iPhone 加入仪表 Wi-Fi，在「当前输出」选择对应春风尺寸，开启仪表投屏，再启动 CarPlay。仪表地址在「输出设置」填写；留空会尝试同网段 `.1`，它不一定是真实网关，连接失败时填写实际仪表 IP。春风使用独立 PXC 会话（TCP 10920/10921/10922，10930 探测），画面尺寸按仪表协商并对齐。声音和操作留在 iPhone 或其蓝牙设备。维护者暂无春风仪表，本版连接、出画和后台行为仍需对应设备实测。
+diff --git a/docs/YADEA-AUTOSTART.md b/docs/YADEA-AUTOSTART.md
+new file mode 100644
+index 0000000..ab386ec
+--- /dev/null
++++ b/docs/YADEA-AUTOSTART.md
+@@ -0,0 +1,77 @@
++# 雅迪仪表 Wi-Fi 自动启动
++
++目标场景：骑手走近车，手机自动回到 `YD…ICM` 热点，CarWithin 自动启动本机 CarPlay 并把画面推到雅迪 5 寸仪表，全程不用掏手机点按钮。
++
++## 1. 先说清楚 iOS 的边界
++
++iOS **不允许**第三方 App 因为「连上了某个 Wi-Fi」而被系统拉起。同一个 iPhone 上能做到的只有三条路：
++
++| 路径 | 前提 | 覆盖的场景 |
++| --- | --- | --- |
++| 前台自动启动 | App 打开着（前台） | 正在看 App、或刚打开没点启动 |
++| 后台待命自动启动 | 「后台待命」开着，静音播放让进程常驻 | 手机锁屏放口袋，App 上一轮会话已结束但进程还在 |
++| 快捷指令 URL | 用户自己配一条个人自动化 | App 已被系统清掉 / 重启过手机 |
++
++第三条用的是 App 新增的 URL scheme：`carwithin://yadea-autostart`。配置方法：
++
++1. 打开「快捷指令」→「自动化」→ 新建 → 触发条件选 **Wi-Fi** → 选择仪表热点（如 `YD66244ED7ICM`）→「已连接」；
++2. 动作搜索「打开 URL」，填入 `carwithin://yadea-autostart`；
++3. 关闭「运行前询问」（需要系统允许的话），否则每次会先弹一个确认。
++
++自动化触发后 App 冷启动，`SceneDelegate` 把请求记下来，`ReceiverViewController.viewDidAppear` 再取走并立刻探测一次仪表。
++
++## 2. App 内怎么配
++
++1. 「设置 → 输出设置 → 当前输出」选 **雅迪 5 寸**；
++2. 「设置 → Wi-Fi 与网络」填一次热点名称（`YD…ICM`）和密码，保存成预设（密码进 Keychain，部分签名读不到 Keychain 时会退化成只在本次运行内有效，日志会说明）；
++3. 系统「设置 → 无线局域网」先手动加入这个热点一次，让 iOS 记住它，之后靠近会自动回连；
++4. 「设置 → 诊断与实验 → 雅迪仪表自动启动（实验）」：
++   - **连上雅迪 Wi-Fi 自动启动**：打开；
++   - **后台待命**：默认打开，靠一段静音音频让 App 不被挂起（会增加耗电）；
++   - **立即探测并启动**：现在就跑一次探测，用来现场确认配置对不对。
++
++MFi 身份不用另外导入：`AccessoryIdentityStore.loadFromBundle()` 会读随包内置的 `certificate.p7b` / `leaf.cer` / `private.x963`，也就是打 IPA 时从 1.0.5 包里嵌进来的那份配件身份。自动启动走的是同一条启动路径（`toggleReceiver` → `receiver.start(identity:)`），没有绕开认证。
++
++## 3. 探测逻辑
++
++`App/YadeaAutoStart.swift`：
++
++1. 本机要有 Wi-Fi IPv4 地址（没有就直接跳过，等 `NWPathMonitor` 下一次回调）；
++2. TCP 连仪表控制端口 `192.168.7.1:8888`（地址可在「输出设置 → 仪表 IP 地址」改）；
++3. 发一条 `0x1F` 校时帧——这条只带时间戳，不会让仪表开始投屏；
++4. 收到任意一帧 `YD` 开头的报文即确认。1.0.5 只比对前两字节，所以 `YD<`（59 44 3C）和部分仪表回的 `YDL`（59 44 4C）都算命中；
++5. 仪表只在有投屏请求时才回包，**静默不算失败**：这时退回看 SSID 形态（`YD` 开头、`ICM` 结尾），两者都对上才认。
++
++节奏：
++
++- 正常每 3 秒探一次；`NWPathMonitor` 报网络变化时立刻补一次；
++- 探测失败后退避 12 秒，避免在没进热点时每 3 秒白连一次；
++- 手动停止后会记住当前端点不再自动启动，关掉再打开开关即可重试。
++
++## 4. 握手重试
++
++仪表没打开投屏页面时，`0x10` 启动请求会被否定（`0xF1`）或者不回 `0x20`。原来的实现一次失败就整个输出结束，自动启动场景下没人盯屏幕，等于白跑。
++
++`YadeaConnection.start()` 现在自己重试：最多 8 次，每次间隔 2 秒，期间不发 `NAV_END`/`0x13`（仪表还没开始投屏，不必告诉它停止）。日志形如：
++
++```
++雅迪：已发送 0x10 启动请求（第 3/8 次），等待 0x20 画布参数
++雅迪：第 3 次握手未完成（仪表连接超时：雅迪 0x20 画布参数超时），2 秒后重试；请在仪表上打开投屏页面
++```
++
++## 5. 日志怎么读
++
++| 日志 | 含义 |
++| --- | --- |
++| `雅迪自动启动：收到雅迪报文 0x20（8 字节载荷），开始启动本机 CarPlay` | 探到了，正在起会话 |
++| `等待仪表：192.168.7.1:8888 连不上` | 手机还没进热点，或热点没起来 |
++| `等待仪表：8888 已连通但没有报文，SSID 也不像仪表热点` | 连上了别的 8888 服务，或 SSID 识别失败 |
++| `未载入 MFi 身份，自动启动不会生效` | 包里缺三个身份文件，检查打 IPA 的步骤 |
++| `已开启，但当前输出是「浏览器」` | 输出没切到雅迪 5 寸 |
++
++## 6. 已知限制
++
++- **后台首次启动未实车验证**：从后台新建 CarPlay 会话依赖私有接口的行为，实测优先「先在前台启动一次」，再靠后台待命维持重连。
++- 后台待命是静音音频常驻，锁屏也耗电；不使用这条通路时请把开关关掉。
++- 仪表侧仍然需要允许投屏（部分固件要求仪表停在投屏页面），App 只能重试，不能替仪表切换页面。
++- 不同固件对 `0x20` 画布参数、能力位的处理不同，画面尺寸以仪表回报为准。
