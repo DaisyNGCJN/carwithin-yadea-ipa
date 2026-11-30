@@ -1,7 +1,7 @@
--rw-r--r--  1 runner  wheel  11467 Nov 29 10:10 App/YadeaConnection.swift
+-rw-r--r--  1 runner  staff  13268 Nov 30 20:05 App/YadeaConnection.swift
 -rw-r--r--  1 runner  wheel   2705 Nov 29 10:10 App/YadeaKeyMap.swift
--rw-r--r--  1 runner  wheel   8331 Nov 29 10:10 App/YadeaProtocol.swift
+-rw-r--r--  1 runner  staff   8563 Nov 30 20:05 App/YadeaProtocol.swift
 /private/tmp/src/CarWithin/TDSCarKit.xcodeproj
 TDSCarKit.xcodeproj
-Xcode 26.6
-Build version 17F113
+Xcode 16.4
+Build version 16F6
