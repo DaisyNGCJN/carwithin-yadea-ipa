@@ -1,0 +1,32 @@
+diff --git a/App/YadeaProtocol.swift b/App/YadeaProtocol.swift
+index fa0b7be..71264cf 100644
+--- a/App/YadeaProtocol.swift
++++ b/App/YadeaProtocol.swift
+@@ -85,15 +85,18 @@ enum YadeaProtocol {
+         var calendar = Calendar(identifier: .gregorian)
+         calendar.timeZone = TimeZone.current
+         let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: now)
+-        return Data([
+-            UInt8(max(0, (parts.year ?? 2000) - 2000)),
+-            UInt8(parts.month ?? 1),
+-            UInt8(parts.day ?? 1),
+-            UInt8(parts.hour ?? 0),
+-            UInt8(parts.minute ?? 0),
+-            UInt8(parts.second ?? 0),
+-            0xFF, 0xFF,
+-        ])
++        // 拆成单独的变量：8 元素的数组字面量里每个元素都套 ?? + 算术 + UInt8 转换，
++        // 会让类型推导的组合爆炸，Xcode 16.4 的编译器会直接报
++        // "unable to type-check this expression in reasonable time"。
++        let year = UInt8(clamping: max(0, (parts.year ?? 2000) - 2000))
++        let month = UInt8(clamping: parts.month ?? 1)
++        let day = UInt8(clamping: parts.day ?? 1)
++        let hour = UInt8(clamping: parts.hour ?? 0)
++        let minute = UInt8(clamping: parts.minute ?? 0)
++        let second = UInt8(clamping: parts.second ?? 0)
++        var payload = Data(capacity: 8)
++        payload.append(contentsOf: [year, month, day, hour, minute, second, 0xFF, 0xFF])
++        return payload
+     }
+ 
+     /// 一帧 JPEG 的一个分片：20 字节帧头 + 数据，再套一层 0x12 报文。
