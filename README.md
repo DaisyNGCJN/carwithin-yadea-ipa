@@ -18,6 +18,7 @@ CarWithin 1.0.6 + 雅迪 5 寸仪表投屏协议移植；用 GitHub Actions（ma
 | `0002-magic-variants.patch` | 同时接受 `YD<`（59 44 3C）与部分仪表回的 `YDL`（59 44 4C）报文头 |
 | `0003-yadea-wifi-autostart.patch` | 连上雅迪热点后自动启动本机 CarPlay 并投屏；连接失败自动重试；`carwithin://yadea-autostart` 供快捷指令拉起 |
 | `0004-mfi-identity-fallback.patch` | 包里没嵌身份时，允许把三个身份文件丢进 App 的 Documents 手动导入一次（不再依赖启动参数） |
+| `0005-yadea-stop-intent.patch` | 新增 `carwithin://yadea-stop`：快捷指令「蓝牙断开 / 离开位置」自动停投屏并收起后台待命，60 秒冷却防反弹 |
 
 ## 0003：雅迪 Wi-Fi 自动启动
 
@@ -42,6 +43,12 @@ iOS 不允许第三方 App 因为「连上某个 Wi-Fi」被系统拉起。能�
 1. App 在前台 —— 直接自动启动；
 2. App 在后台待命 —— 自动启动；
 3. App 被系统清掉 —— 用「快捷指令 → 自动化 → Wi-Fi → 连接到仪表热点 → 打开 URL `carwithin://yadea-autostart`」，`SceneDelegate` 收到后冷启动并立刻探测一次。
+
+### 下车自动停止
+
+`carwithin://yadea-stop` 挂在「蓝牙断开」或「离开位置」自动化上，触发后立刻结束投屏（`stop()`）、收掉静音播放、把后台待命标为暂停，并进入 60 秒冷却，避免 URL 冷启动的探针马上又把投屏拉回去。等网络真正变化（下次连上仪表热点）自动恢复待命。
+
+配置：「快捷指令 → 自动化 → 新建 → 蓝牙 → 选车机 → 已断开」（或「离开 → 选停车点」）→ 动作「打开 URL」→ 填 `carwithin://yadea-stop`。
 
 ## MFi 配件身份
 

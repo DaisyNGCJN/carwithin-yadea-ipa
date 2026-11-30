@@ -1,0 +1,264 @@
+diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
+index 9259e5d..2fa63f1 100644
+--- a/App/ReceiverViewController.swift
++++ b/App/ReceiverViewController.swift
+@@ -227,6 +227,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     private let yadeaStandbySwitch = UISwitch()
+     private let yadeaAutoStartStatus = StatusLabel()
+     private var yadeaProbeBackoffUntil: Date?
++    /// 快捷指令刚要求停止时先冷一会儿，避免 URL 冷启动后探针立刻又把投屏拉起来。
++    private var yadeaStartCooldownUntil: Date?
++    /// 快捷指令要求停止后暂停后台待命，等网络变了（下次上车连上热点）再自动恢复。
++    private var yadeaStandbySuspended = false
++    private static let yadeaStopCooldown: TimeInterval = 60
+     /// 自动启动要在没有会话时也发现 Wi-Fi 变化，只能靠静音播放让 App 留在后台。
+     private var yadeaStandbyEnabled: Bool { yadeaAutoStartSwitch.isOn && yadeaStandbySwitch.isOn && outputMode == .yadea5 }
+     private var yadeaAutoStartEnabled: Bool { yadeaAutoStartSwitch.isOn && outputMode == .yadea5 }
+@@ -434,6 +439,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         if !running { modeChanged() }
+         // 冷启动时 URL scheme 可能比界面先到，这里补一次消费。
+         yadeaLaunchRequested()
++        yadeaStopRequested()
+         updateStandbyResidency()
+         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+             self?.checkForUpdates(manual: false)
+@@ -903,6 +909,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+                 self?.refreshNetworkAddresses()
+                 // 刚连上（或换了一个）Wi-Fi 时不必等下一个 3 秒周期，先把退避清掉再探一次。
+                 self?.yadeaProbeBackoffUntil = nil
++                // 下车时用快捷指令停过待命；只有重新拿到 Wi-Fi 地址（真的又连上了）才恢复，
++                // 否则仪表断电导致掉网也会被当成「上车」，待命就白开了。
++                if self?.yadeaStandbySuspended == true, ReceiverConfiguration.wifiIPv4Address() != nil {
++                    self?.yadeaStandbySuspended = false
++                    self?.updateStandbyResidency()
++                }
+                 self?.probeInstrumentAutoStart()
+             }
+         }
+@@ -923,6 +935,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         NotificationCenter.default.addObserver(self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
+         NotificationCenter.default.addObserver(self, selector: #selector(yadeaLaunchRequested),
+                                                name: YadeaLaunchIntent.notification, object: nil)
++        NotificationCenter.default.addObserver(self, selector: #selector(yadeaStopRequested),
++                                               name: YadeaLaunchIntent.stopNotification, object: nil)
+         NotificationCenter.default.addObserver(self, selector: #selector(airPlayAudioRouteChanged),
+             name: AVAudioSession.routeChangeNotification, object: nil)
+         updateTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+@@ -2000,6 +2014,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         instrumentAutoStartGeneration = UUID()
+         instrumentAutoStartSuppressed = nil
+         yadeaProbeBackoffUntil = nil
++        yadeaStartCooldownUntil = nil
++        yadeaStandbySuspended = false
+         yadeaAutoStartStatus.text = yadeaAutoStartSwitch.isOn
+             ? CWL("已开启：连上雅迪仪表 Wi-Fi 后自动启动（当前输出需为「雅迪 5 寸」）")
+             : CWL("已关闭")
+@@ -2013,15 +2029,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+ 
+     @objc private func yadeaStandbyChanged() {
+         UserDefaults.standard.set(yadeaStandbySwitch.isOn, forKey: Self.yadeaStandbyKey)
++        yadeaStandbySuspended = false
+         updateStandbyResidency()
+     }
+ 
+     /// 没有 CarPlay 会话时也要让 App 活着，否则一进后台就被系统挂起，发现不了仪表热点。
+     private func updateStandbyResidency() {
+-        if yadeaStandbyEnabled, !keepAlive.isRunning {
++        let wanted = yadeaStandbyEnabled && !yadeaStandbySuspended
++        if wanted, !keepAlive.isRunning {
+             if keepAlive.start() { log(CWL("雅迪自动启动：后台待命已开启（静音播放，会增加耗电）")) }
+             else { yadeaAutoStartStatus.text = CWL("后台待命启动失败：系统拒绝了静音播放") }
+-        } else if !yadeaStandbyEnabled, !running, keepAlive.isRunning {
++        } else if !wanted, !running, keepAlive.isRunning {
+             keepAlive.stop()
+             log(CWL("雅迪自动启动：后台待命已关闭"))
+         }
+@@ -2066,6 +2084,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         if !forced {
+             guard endpoint.key != instrumentAutoStartSuppressed else { return }
+             if endpoint.yadea {
++                if let cooldown = yadeaStartCooldownUntil, cooldown > Date() { return }
+                 if let backoff = yadeaProbeBackoffUntil, backoff > Date() { return }
+             } else if presentedViewController != nil {
+                 return
+@@ -2127,11 +2146,34 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             return
+         }
+         yadeaProbeBackoffUntil = nil
++        yadeaStartCooldownUntil = nil
++        yadeaStandbySuspended = false
+         instrumentAutoStartSuppressed = nil
+         log(CWL("收到 carwithin://yadea-autostart 请求，立即探测仪表"))
+         probeInstrumentAutoStart(forced: true)
+     }
+ 
++    /// URL scheme 请求（快捷指令）：停止投屏。挂在「蓝牙断开」「离开位置」上，下车不用掏手机。
++    @objc private func yadeaStopRequested() {
++        guard YadeaLaunchIntent.consumeStop() else { return }
++        // URL 冷启动会顺带把探针也启动，所以先冷一会儿，别刚停下又投屏。
++        yadeaStartCooldownUntil = Date().addingTimeInterval(Self.yadeaStopCooldown)
++        // 冷启动时没有会话可停，也要记住当前端点别再自动拉起来。
++        if instrumentAutoStartSuppressed == nil {
++            instrumentAutoStartSuppressed = instrumentAutoStartEndpoint()?.key
++        }
++        // 待命也一起收掉，否则停完还占着电；下次连上仪表热点自动恢复。
++        yadeaStandbySuspended = true
++        let wasActive = running || waitingForNetwork
++        if wasActive { stop() }
++        if keepAlive.isRunning { keepAlive.stop() }
++        updateStandbyResidency()
++        yadeaAutoStartStatus.text = wasActive
++            ? CWL("已按快捷指令停止投屏，后台待命暂停；下次连上仪表热点自动恢复")
++            : CWL("已按快捷指令停止；当前没有在投屏")
++        log(CWL("收到 carwithin://yadea-stop 请求，已停止投屏并收起后台待命"))
++    }
++
+     @objc private func modeChanged() {
+         updateStandbyResidency()
+         if UIDevice.current.userInterfaceIdiom == .phone { modeControl.selectedSegmentIndex = 1 }
+@@ -3713,12 +3755,13 @@ extension ReceiverViewController {
+ 
+     /// 雅迪：连上仪表热点就启动本机 CarPlay 并投屏。跟输出参数放在同一页，切换输出时不会误开。
+     private func yadeaAutomaticSection() -> SettingsSection {
+-        SettingsSection(CWL("连上 Wi-Fi 自动启动"), footer: CWL("默认关闭。iPhone 加入 YD…ICM 热点后，App 每 3 秒探测一次仪表控制端口 8888，收到雅迪报文即自动启动本机 CarPlay 并投屏。iOS 不允许第三方 App 因 Wi-Fi 连接自启，App 被系统清掉时请配合「快捷指令 → 自动化 → Wi-Fi → 连接到仪表热点 → 打开 URL carwithin://yadea-autostart」。后台待命靠静音播放维持进程，会增加耗电。"), [
++        SettingsSection(CWL("连上 Wi-Fi 自动启动"), footer: CWL("默认关闭。iPhone 加入 YD…ICM 热点后，App 每 3 秒探测一次仪表控制端口 8888，收到雅迪报文即自动启动本机 CarPlay 并投屏。iOS 不允许第三方 App 因 Wi-Fi 连接自启，App 被系统清掉时请配合快捷指令自动化：连上热点打开 carwithin://yadea-autostart，蓝牙断开或离开位置打开 carwithin://yadea-stop。后台待命靠静音播放维持进程，会增加耗电。"), [
+             .control(CWL("连上雅迪 Wi-Fi 自动启动"), icon: ("bolt.car.fill", .systemOrange), yadeaAutoStartSwitch),
+             .control(CWL("后台待命"), icon: ("moon.zzz.fill", .systemIndigo), yadeaStandbySwitch),
+             .action(CWL("立即探测并启动"), icon: ("dot.radiowaves.left.and.right", .systemBlue),
+                     detail: { [unowned self] in self.yadeaAutoStartStatus.text }) { [unowned self] in
+                 self.yadeaProbeBackoffUntil = nil
++                self.yadeaStartCooldownUntil = nil
+                 self.instrumentAutoStartSuppressed = nil
+                 self.probeInstrumentAutoStart(forced: true)
+             },
+diff --git a/App/YadeaAutoStart.swift b/App/YadeaAutoStart.swift
+index 141c741..cbea130 100644
+--- a/App/YadeaAutoStart.swift
++++ b/App/YadeaAutoStart.swift
+@@ -89,27 +89,44 @@ enum YadeaAutoStartProbe {
+     }
+ }
+ 
+-/// 外部请求「现在就探测并启动」。快捷指令可以把 `carwithin://yadea-autostart` 挂在
+-/// 「连接到 Wi-Fi YD…ICM」这条自动化上，用来覆盖 App 已被系统清掉的情况。
++/// 外部请求「现在就探测并启动」或「停止投屏」。快捷指令可以把 `carwithin://yadea-autostart`
++/// 挂在「连接到 Wi-Fi YD…ICM」上，把 `carwithin://yadea-stop` 挂在「蓝牙断开 / 离开位置」上，
++/// 用来覆盖 App 已被系统清掉的情况。
+ enum YadeaLaunchIntent {
+     static let scheme = "carwithin"
+-    static let host = "yadea-autostart"
++    static let startHost = "yadea-autostart"
++    static let stopHost = "yadea-stop"
+     static let notification = Notification.Name("CarWithin.yadeaAutoStartRequested")
++    static let stopNotification = Notification.Name("CarWithin.yadeaStopRequested")
+ 
+     private static let lock = NSLock()
+-    private static var pending = false
++    private static var pendingStart = false
++    private static var pendingStop = false
+ 
+     /// 冷启动时 URL 先到、界面后建，所以先记下来，界面出现后再取一次。
+     static func request() {
+-        lock.lock(); pending = true; lock.unlock()
++        lock.lock(); pendingStart = true; lock.unlock()
+         NotificationCenter.default.post(name: notification, object: nil)
+     }
+ 
++    static func requestStop() {
++        lock.lock(); pendingStop = true; lock.unlock()
++        NotificationCenter.default.post(name: stopNotification, object: nil)
++    }
++
+     @discardableResult
+     static func consume() -> Bool {
+         lock.lock(); defer { lock.unlock() }
+-        let value = pending
+-        pending = false
++        let value = pendingStart
++        pendingStart = false
++        return value
++    }
++
++    @discardableResult
++    static func consumeStop() -> Bool {
++        lock.lock(); defer { lock.unlock() }
++        let value = pendingStop
++        pendingStop = false
+         return value
+     }
+ 
+@@ -117,8 +134,11 @@ enum YadeaLaunchIntent {
+         guard url.scheme?.lowercased() == scheme else { return false }
+         let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+         let target = (url.host ?? path).lowercased()
+-        guard target == host else { return false }
+-        request()
++        switch target {
++        case startHost: request()
++        case stopHost: requestStop()
++        default: return false
++        }
+         return true
+     }
+ }
+diff --git a/README.zh-CN.md b/README.zh-CN.md
+index 91ccb2b..f643e21 100644
+--- a/README.zh-CN.md
++++ b/README.zh-CN.md
+@@ -145,7 +145,7 @@ iPhone 加入仪表 Wi-Fi，选择同名 Wi-Fi 预设，在「当前输出」选
+ 2. 在「当前输出」选择「雅迪 5 寸」。仪表 IP 默认 `192.168.7.1`，可在「输出设置」修改。
+ 3. 启动本机 CarPlay。控制通道走 TCP 8888（`YD<` 报文），画面走 UDP 8889；仪表在 `0x20` 里回报的画布尺寸优先，默认按 800×480 JPEG、最高 10 FPS 输出。
+ 
+-想让手机靠近车辆、连上热点后自动启动，打开「设置 → 输出设置 → 雅迪 5 寸 → 连上 Wi-Fi 自动启动」，详见[实现说明](docs/YADEA-AUTOSTART.md)。App 每 3 秒核对一次仪表报文，确认后自动启动本机 CarPlay 并投屏，MFi 身份沿用随包内置的配件证书。iOS 不允许第三方 App 因 Wi-Fi 连接自启：App 被系统清掉时需要配合 `carwithin://yadea-autostart` 和一条快捷指令自动化。
++想让手机靠近车辆、连上热点后自动启动，打开「设置 → 输出设置 → 雅迪 5 寸 → 连上 Wi-Fi 自动启动」，详见[实现说明](docs/YADEA-AUTOSTART.md)。App 每 3 秒核对一次仪表报文，确认后自动启动本机 CarPlay 并投屏，MFi 身份沿用随包内置的配件证书。iOS 不允许第三方 App 因 Wi-Fi 连接自启：App 被系统清掉时需要配合快捷指令自动化（连上热点打开 `carwithin://yadea-autostart`，蓝牙断开或离开位置打开 `carwithin://yadea-stop`）。
+ 
+ ### 春风 5 寸与 6.2 寸仪表
+ 
+diff --git a/docs/YADEA-AUTOSTART.md b/docs/YADEA-AUTOSTART.md
+index b44d280..cfa89f9 100644
+--- a/docs/YADEA-AUTOSTART.md
++++ b/docs/YADEA-AUTOSTART.md
+@@ -12,13 +12,24 @@ iOS **不允许**第三方 App 因为「连上了某个 Wi-Fi」而被系统拉
+ | 后台待命自动启动 | 「后台待命」开着，静音播放让进程常驻 | 手机锁屏放口袋，App 上一轮会话已结束但进程还在 |
+ | 快捷指令 URL | 用户自己配一条个人自动化 | App 已被系统清掉 / 重启过手机 |
+ 
+-第三条用的是 App 新增的 URL scheme：`carwithin://yadea-autostart`。配置方法：
++第三条用的是 App 新增的两个 URL scheme：`carwithin://yadea-autostart`（上车启动）和 `carwithin://yadea-stop`（下车停止）。配置方法：
++
++**A. 上车自动启动**
+ 
+ 1. 打开「快捷指令」→「自动化」→ 新建 → 触发条件选 **Wi-Fi** → 选择仪表热点（如 `YD66244ED7ICM`）→「已连接」；
+ 2. 动作搜索「打开 URL」，填入 `carwithin://yadea-autostart`；
+ 3. 关闭「运行前询问」（需要系统允许的话），否则每次会先弹一个确认。
+ 
+-自动化触发后 App 冷启动，`SceneDelegate` 把请求记下来，`ReceiverViewController.viewDidAppear` 再取走并立刻探测一次仪表。
++**B. 下车自动停止（二选一，也可以两条都配）**
++
++- **蓝牙断开**：自动化 → 新建 → 触发条件选 **蓝牙** → 选车机/耳机设备 →「已断开」→ 动作「打开 URL」填 `carwithin://yadea-stop`；
++- **离开位置**：自动化 → 新建 → 触发条件选 **离开** → 选停车点（半径建议 200 米）→ 动作同样填 `carwithin://yadea-stop`。
++
++自动化触发后 App 冷启动，`SceneDelegate` 把请求记下来，`ReceiverViewController.viewDidAppear` 再取走：启动请求立刻探测一次仪表，停止请求立刻结束投屏。
++
++`yadea-stop` 做三件事：结束 CarPlay 会话（`stop()`）、收掉静音播放（否则停完还在后台耗电）、把后台待命标记为「暂停」并进入 60 秒冷却。冷却期内即使 App 被 URL 冷启动、探针跑起来也不会马上又把投屏拉回去；等网络真正发生变化（`NWPathMonitor` 报有 Wi-Fi IPv4 地址，也就是下次上车连上热点）才自动恢复待命。
++
++> 注意：`stop()` 本身会为「后台待命」保留静音播放，所以 `yadea-stop` 是显式地把待命一起收掉；如果想要熄火但暂时不下车，别用这条自动化，手动点界面上的「停止」即可。
+ 
+ ## 2. App 内怎么配
+ 
+@@ -46,7 +57,7 @@ MFi 身份不用另外导入：`AccessoryIdentityStore.loadFromBundle()` 会读
+ 
+ - 正常每 3 秒探一次；`NWPathMonitor` 报网络变化时立刻补一次；
+ - 探测失败后退避 12 秒，避免在没进热点时每 3 秒白连一次；
+-- 手动停止后会记住当前端点不再自动启动，关掉再打开开关即可重试。
++- 手动停止后记住当前端点不再自动启动（`instrumentAutoStartSuppressed`）；快捷指令停止还会额外冷却 60 秒并暂停后台待命，关掉再打开开关或重新连上 Wi-Fi 即可恢复。
+ 
+ ## 4. 握手重试
+ 
+@@ -68,6 +79,7 @@ MFi 身份不用另外导入：`AccessoryIdentityStore.loadFromBundle()` 会读
+ | `等待仪表：8888 已连通但没有报文，SSID 也不像仪表热点` | 连上了别的 8888 服务，或 SSID 识别失败 |
+ | `未载入 MFi 身份，自动启动不会生效` | 包里缺三个身份文件，检查打 IPA 的步骤 |
+ | `已开启，但当前输出是「浏览器」` | 输出没切到雅迪 5 寸 |
++| `收到 carwithin://yadea-stop 请求，已停止投屏并收起后台待命` | 快捷指令停止已生效 |
+ 
+ ## 6. 已知限制
+ 
