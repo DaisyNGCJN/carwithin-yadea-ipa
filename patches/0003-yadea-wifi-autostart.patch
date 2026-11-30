@@ -80,7 +80,7 @@ index 5b56144..73f490a 100644
  	<true/>
  	<key>NSAppTransportSecurity</key>
 diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
-index cf4889d..5c30ecd 100644
+index cf4889d..356d4f9 100644
 --- a/App/ReceiverViewController.swift
 +++ b/App/ReceiverViewController.swift
 @@ -219,6 +219,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
@@ -448,25 +448,37 @@ index cf4889d..5c30ecd 100644
      }
      @objc private func zeehoFrameRateChanged() {
          guard !running else { return }
-@@ -3525,7 +3685,7 @@ extension ReceiverViewController {
-         let automatic = SettingsSection(CWL("仪表自动启动（实验）"), footer: CWL("默认关闭。当前仅支持春风 5/6.2 寸：App 在前台、未运行且不在设置页面时，核对 PXC 投屏探测应答后启动。需先加入仪表 Wi-Fi 并填好本机 CarPlay 网络设置；不是后台唤醒。手动停止后，当前地址不再自动启动，可关闭再开启此开关重试。"), [
-             .control(CWL("检测到春风仪表自动启动"), icon: ("bolt.car.fill", .systemOrange), instrumentAutoStartSwitch)
-         ])
--        var sections = [automatic, SettingsSection(CWL("实验性功能"), footer: CWL("检查这台 iPhone 是否允许 App 发布本机 iAP2 配件端点（本机 CarPlay 的前提）。CarPlay 运行中不能测试。"), [
-+        var sections = [automatic, yadeaAutomaticSection(), SettingsSection(CWL("实验性功能"), footer: CWL("检查这台 iPhone 是否允许 App 发布本机 iAP2 配件端点（本机 CarPlay 的前提）。CarPlay 运行中不能测试。"), [
-             .action(CWL("测试本机传输能力"), icon: ("checkmark.shield.fill", .systemPink), detail: { [unowned self] in self.statusLabel.text }) { [unowned self] in
-                 self.testSameDeviceTransport()
+@@ -2718,7 +2878,9 @@ extension ReceiverViewController {
              }
-@@ -3541,6 +3701,22 @@ extension ReceiverViewController {
+             connection.append(.page(CWL("Wi-Fi 预设"), icon: ("list.bullet", .systemBlue), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() })
+             connection.append(.control(CWL("当前输出"), icon: ("point.3.connected.trianglepath.dotted", .systemIndigo), headUnitOutput))
+-            connection.append(.page(CWL("输出设置"), icon: ("slider.horizontal.3", .systemGray)) { [unowned self] in self.headUnitPage() })
++            connection.append(.page(CWL("输出设置"), icon: ("slider.horizontal.3", .systemGray), detail: { [unowned self] in
++                self.outputMode == .yadea5 && self.yadeaAutoStartSwitch.isOn ? CWL("自动启动开") : nil
++            }) { [unowned self] in self.headUnitPage() })
+             if outputMode == .browser {
+                 connection.append(.page(CWL("HTTPS 设置"), icon: ("lock.shield", .systemBlue)) { [unowned self] in self.httpsSettingsPage() })
+             }
+@@ -3200,7 +3362,9 @@ extension ReceiverViewController {
+                         self.scanMotorcycleBluetooth()
+                     })
+                 }
+-                return [SettingsSection(profile.title, footer: profile.instructions, rows)]
++                var sections = [SettingsSection(profile.title, footer: profile.instructions, rows)]
++                if profile.transport == .yadea { sections.append(yadeaAutomaticSection()) }
++                return sections
+             }
+         }
+     }
+@@ -3541,6 +3705,21 @@ extension ReceiverViewController {
          return sections
      }
  
-+    /// 雅迪：连上仪表热点就启动本机 CarPlay 并投屏。
++    /// 雅迪：连上仪表热点就启动本机 CarPlay 并投屏。跟输出参数放在同一页，切换输出时不会误开。
 +    private func yadeaAutomaticSection() -> SettingsSection {
-+        SettingsSection(CWL("雅迪仪表自动启动（实验）"), footer: CWL("默认关闭。iPhone 加入 YD…ICM 热点后，App 每 3 秒探测一次仪表控制端口 8888，收到雅迪报文即自动启动本机 CarPlay 并投屏；「当前输出」需为「雅迪 5 寸」，MFi 身份沿用随包内置的配件证书。iOS 不允许第三方 App 因 Wi-Fi 连接自启，App 被系统清掉时请配合「快捷指令 → 自动化 → Wi-Fi → 连接到仪表热点 → 打开 URL carwithin://yadea-autostart」。后台待命靠静音播放维持进程，会增加耗电。"), [
++        SettingsSection(CWL("连上 Wi-Fi 自动启动"), footer: CWL("默认关闭。iPhone 加入 YD…ICM 热点后，App 每 3 秒探测一次仪表控制端口 8888，收到雅迪报文即自动启动本机 CarPlay 并投屏。iOS 不允许第三方 App 因 Wi-Fi 连接自启，App 被系统清掉时请配合「快捷指令 → 自动化 → Wi-Fi → 连接到仪表热点 → 打开 URL carwithin://yadea-autostart」。后台待命靠静音播放维持进程，会增加耗电。"), [
 +            .control(CWL("连上雅迪 Wi-Fi 自动启动"), icon: ("bolt.car.fill", .systemOrange), yadeaAutoStartSwitch),
 +            .control(CWL("后台待命"), icon: ("moon.zzz.fill", .systemIndigo), yadeaStandbySwitch),
-+            .info(CWL("当前输出"), headUnitOutput.selectedTitle),
 +            .action(CWL("立即探测并启动"), icon: ("dot.radiowaves.left.and.right", .systemBlue),
 +                    detail: { [unowned self] in self.yadeaAutoStartStatus.text }) { [unowned self] in
 +                self.yadeaProbeBackoffUntil = nil
@@ -698,7 +710,7 @@ index dacce6c..9378ced 100644
  
      func write(_ jpeg: Data) throws {
 diff --git a/README.zh-CN.md b/README.zh-CN.md
-index d208672..f7107e6 100644
+index d208672..33fa9d5 100644
 --- a/README.zh-CN.md
 +++ b/README.zh-CN.md
 @@ -139,6 +139,14 @@ iPhone 加入仪表 Wi-Fi，选择同名 Wi-Fi 预设，在「当前输出」选
@@ -711,14 +723,14 @@ index d208672..f7107e6 100644
 +2. 在「当前输出」选择「雅迪 5 寸」。仪表 IP 默认 `192.168.7.1`，可在「输出设置」修改。
 +3. 启动本机 CarPlay。控制通道走 TCP 8888（`YD<` 报文），画面走 UDP 8889；仪表在 `0x20` 里回报的画布尺寸优先，默认按 800×480 JPEG、最高 10 FPS 输出。
 +
-+想让手机靠近车辆、连上热点后自动启动，打开「设置 → 诊断与实验 → 雅迪仪表自动启动」，详见[实现说明](docs/YADEA-AUTOSTART.md)。App 每 3 秒核对一次仪表报文，确认后自动启动本机 CarPlay 并投屏，MFi 身份沿用随包内置的配件证书。iOS 不允许第三方 App 因 Wi-Fi 连接自启：App 被系统清掉时需要配合 `carwithin://yadea-autostart` 和一条快捷指令自动化。
++想让手机靠近车辆、连上热点后自动启动，打开「设置 → 输出设置 → 雅迪 5 寸 → 连上 Wi-Fi 自动启动」，详见[实现说明](docs/YADEA-AUTOSTART.md)。App 每 3 秒核对一次仪表报文，确认后自动启动本机 CarPlay 并投屏，MFi 身份沿用随包内置的配件证书。iOS 不允许第三方 App 因 Wi-Fi 连接自启：App 被系统清掉时需要配合 `carwithin://yadea-autostart` 和一条快捷指令自动化。
 +
  ### 春风 5 寸与 6.2 寸仪表
  
  iPhone 加入仪表 Wi-Fi，在「当前输出」选择对应春风尺寸，开启仪表投屏，再启动 CarPlay。仪表地址在「输出设置」填写；留空会尝试同网段 `.1`，它不一定是真实网关，连接失败时填写实际仪表 IP。春风使用独立 PXC 会话（TCP 10920/10921/10922，10930 探测），画面尺寸按仪表协商并对齐。声音和操作留在 iPhone 或其蓝牙设备。维护者暂无春风仪表，本版连接、出画和后台行为仍需对应设备实测。
 diff --git a/docs/YADEA-AUTOSTART.md b/docs/YADEA-AUTOSTART.md
 new file mode 100644
-index 0000000..ab386ec
+index 0000000..b44d280
 --- /dev/null
 +++ b/docs/YADEA-AUTOSTART.md
 @@ -0,0 +1,77 @@
@@ -749,7 +761,7 @@ index 0000000..ab386ec
 +1. 「设置 → 输出设置 → 当前输出」选 **雅迪 5 寸**；
 +2. 「设置 → Wi-Fi 与网络」填一次热点名称（`YD…ICM`）和密码，保存成预设（密码进 Keychain，部分签名读不到 Keychain 时会退化成只在本次运行内有效，日志会说明）；
 +3. 系统「设置 → 无线局域网」先手动加入这个热点一次，让 iOS 记住它，之后靠近会自动回连；
-+4. 「设置 → 诊断与实验 → 雅迪仪表自动启动（实验）」：
++4. 「设置 → 输出设置 → 雅迪 5 寸 → 连上 Wi-Fi 自动启动」：
 +   - **连上雅迪 Wi-Fi 自动启动**：打开；
 +   - **后台待命**：默认打开，靠一段静音音频让 App 不被挂起（会增加耗电）；
 +   - **立即探测并启动**：现在就跑一次探测，用来现场确认配置对不对。

@@ -18,7 +18,9 @@ permissions:
 env:
   DEFAULT_SRC: "https://aka.doubaocdn.com/s/GsQfVcYHym"
   BUNDLE_ID: "com.hanlinzhou.SameDeviceCarPlayPoC"
-  IDENTITY_IPA: "https://aka.doubaocdn.com/s/J2xwyMX7K9"
+  # 身份来源必须是能下载到的公开包：原来的 aka.doubaocdn.com 短链已失效（404），
+  # 现在直接取本仓库第一个成功构建的 Release 资产，里面已经嵌了三个身份文件。
+  IDENTITY_IPA: "https://github.com/chaimang/carwithin-yadea-ipa/releases/download/yadea-20261129-130939/CarWithin-yadea5-unsigned.ipa"
 
 jobs:
   build:
@@ -134,6 +136,10 @@ jobs:
             IDAPP=$(ls -d /tmp/id/Payload/*.app | head -1)
             for f in certificate.p7b leaf.cer private.x963; do
               if [ -f "$IDAPP/$f" ]; then cp "$IDAPP/$f" "$APP/$f" && echo "embedded $f"; else echo "missing $f"; fi
+            done
+            # 身份文件缺一个，App 启动就会禁用「启动本机 CarPlay」，所以这里必须失败，而不是出一个能装不能用的包。
+            for f in certificate.p7b leaf.cer private.x963; do
+              [ -f "$APP/$f" ] || { echo "::error::identity file $f was not embedded (IDENTITY_IPA=$IDENTITY_IPA)"; exit 1; }
             done
             echo "--- bundle ---"; ls -l "$APP"
             rm -rf /tmp/ipa && mkdir -p /tmp/ipa/Payload && cp -R "$APP" /tmp/ipa/Payload/

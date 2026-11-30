@@ -1,0 +1,104 @@
+diff --git a/App/AccessoryIdentityStore.swift b/App/AccessoryIdentityStore.swift
+index da7d4c4..a3e08ec 100644
+--- a/App/AccessoryIdentityStore.swift
++++ b/App/AccessoryIdentityStore.swift
+@@ -33,7 +33,23 @@ enum AccessoryIdentityStore {
+     }
+ 
+     static func importFromDocuments() throws -> AccessoryIdentity {
+-        let directory = try stagingDirectory()
++        try importFrom(directory: stagingDirectory())
++    }
++
++    /// 打包时漏了身份文件、又没法传启动参数时，把三个文件拖进 App 的 Documents 即可。
++    /// 先看 Documents 根目录（开文件共享后 Finder /「文件」App 能看到），再看旧版的 IdentityImport 子目录。
++    static func importFromUserDocuments() throws -> AccessoryIdentity {
++        guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
++            throw StoreError.documentsUnavailable
++        }
++        let roots = [documents, documents.appendingPathComponent("IdentityImport", isDirectory: true)]
++        guard let directory = roots.first(where: {
++            FileManager.default.fileExists(atPath: $0.appendingPathComponent("private.x963").path)
++        }) else { throw StoreError.identityMissing }
++        return try importFrom(directory: directory)
++    }
++
++    private static func importFrom(directory: URL) throws -> AccessoryIdentity {
+         let chainURL = directory.appendingPathComponent("certificate.p7b")
+         let leafURL = directory.appendingPathComponent("leaf.cer")
+         let keyURL = directory.appendingPathComponent("private.x963")
+@@ -52,7 +68,10 @@ enum AccessoryIdentityStore {
+             let identity = try load()
+             try? FileManager.default.removeItem(at: chainURL)
+             try? FileManager.default.removeItem(at: leafURL)
+-            try? FileManager.default.removeItem(at: directory)
++            // Documents 根目录是用户的，只清掉这三个文件，不删目录。
++            if directory.lastPathComponent == "IdentityImport" {
++                try? FileManager.default.removeItem(at: directory)
++            }
+             return identity
+         } catch {
+             deleteStoredIdentity()
+diff --git a/App/Info.plist b/App/Info.plist
+index 73f490a..28952d4 100644
+--- a/App/Info.plist
++++ b/App/Info.plist
+@@ -33,6 +33,8 @@
+ 	</array>
+ 	<key>LSRequiresIPhoneOS</key>
+ 	<true/>
++	<key>LSSupportsOpeningDocumentsInPlace</key>
++	<true/>
+ 	<key>NSAppTransportSecurity</key>
+ 	<dict>
+ 		<key>NSAllowsLocalNetworking</key>
+@@ -81,6 +83,8 @@
+ 		<string>audio</string>
+ 		<string>bluetooth-central</string>
+ 	</array>
++	<key>UIFileSharingEnabled</key>
++	<true/>
+ 	<key>UILaunchScreen</key>
+ 	<dict/>
+ 	<key>UISupportedInterfaceOrientations</key>
+diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
+index 356d4f9..9259e5d 100644
+--- a/App/ReceiverViewController.swift
++++ b/App/ReceiverViewController.swift
+@@ -1660,15 +1660,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+                 identity = keychainIdentity
+                 log(CWL("已从 Keychain 载入 MFi 身份，ECDSA 自检通过"))
+             } else {
+-                identity = try AccessoryIdentityStore.loadFromBundle()
+-                log(CWL("已从内置资源载入 MFi 身份，ECDSA 自检通过"))
++                do {
++                    identity = try AccessoryIdentityStore.loadFromBundle()
++                    log(CWL("已从内置资源载入 MFi 身份，ECDSA 自检通过"))
++                } catch {
++                    // 包里没嵌身份（例如只编了源码）：允许从 App 的 Documents 手动导入一次。
++                    identity = try AccessoryIdentityStore.importFromUserDocuments()
++                    log(CWL("已从 Documents 导入 MFi 身份并存入 Keychain"))
++                }
+             }
+             startButton.isEnabled = true
+             statusLabel.text = CWL("可以开始连接")
+         } catch {
+             identity = nil
+             statusLabel.text = CWL("尚未导入有效的 MFi 身份"); startButton.isEnabled = false
+-            log(CWL("请通过 Documents/IdentityImport 导入 certificate.p7b、leaf.cer 和 private.x963。错误：{1}", [String(describing: error.localizedDescription)]))
++            log(CWL("没有可用的 MFi 身份。把 certificate.p7b、leaf.cer、private.x963 放进 App 的 Documents（文件 App › 我的 iPhone › CarWithin），或使用打包时已嵌入身份的 IPA。错误：{1}", [String(describing: error.localizedDescription)]))
+             if importing { saveIdentityImportResult("failure: \(error.localizedDescription)") }
+         }
+     }
+diff --git a/README.zh-CN.md b/README.zh-CN.md
+index 33fa9d5..91ccb2b 100644
+--- a/README.zh-CN.md
++++ b/README.zh-CN.md
+@@ -179,6 +179,7 @@ iPhone 加入仪表 Wi-Fi，在「当前输出」选择对应春风尺寸，开
+ - **连接成功但不出画面。** 试用 H.264、较低的分辨率或帧率，也可换浏览器。Redmi K30 5G 的 X 浏览器已实测能播放 HTTP 和 HTTPS。同机的 Chrome 109 曾遇到 H.265 解码失败。若切换网页后出现硬解码器资源不足，重启浏览器再试。
+ - **网页有画面但没声音。** 检查是否已选「随画面传输（Wi-Fi）」并重新启动 CarPlay。若网页显示「开启声音」，点一下，再检查接收设备的音量。
+ - **如何查版本或反馈问题。** 在「设置 → 关于」查看版本、检查更新或查看发布记录。反馈问题时请附 iPhone 和接收设备型号、系统、浏览器版本、HTTP/HTTPS、编码和分辨率，以及「设置 → 诊断与实验 → 日志」中相关片段。 [提交问题](https://github.com/xmz28/CarWithin/issues)
++- **提示「尚未导入有效的 MFi 身份」、启动按钮是灰的。** 自编的包里缺了三个配件身份文件，不是网络问题。把 `certificate.p7b`、`leaf.cer`、`private.x963` 放进 App 的 Documents（「文件」App › 我的 iPhone › CarWithin），重新打开 App 会自动导入并写进 Keychain；也可以改在打包时把这三个文件放进 `Payload/CarWithin.app/` 再压包。
+ 
+ ## 工作原理与许可
+ 

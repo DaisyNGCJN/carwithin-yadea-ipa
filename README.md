@@ -17,14 +17,15 @@ CarWithin 1.0.6 + 雅迪 5 寸仪表投屏协议移植；用 GitHub Actions（ma
 | `0001-darwin-posix.patch` | `bind` / `connect` 与 `YadeaConnection` 的实例方法重名，显式写成 `Darwin.bind` / `Darwin.connect` |
 | `0002-magic-variants.patch` | 同时接受 `YD<`（59 44 3C）与部分仪表回的 `YDL`（59 44 4C）报文头 |
 | `0003-yadea-wifi-autostart.patch` | 连上雅迪热点后自动启动本机 CarPlay 并投屏；连接失败自动重试；`carwithin://yadea-autostart` 供快捷指令拉起 |
+| `0004-mfi-identity-fallback.patch` | 包里没嵌身份时，允许把三个身份文件丢进 App 的 Documents 手动导入一次（不再依赖启动参数） |
 
 ## 0003：雅迪 Wi-Fi 自动启动
 
 装好之后在 App 里：
 
-1. 「输出设置 → 当前输出」选 **雅迪 5 寸**；
+1. 「设置 → 当前输出」选 **雅迪 5 寸**；
 2. 「Wi-Fi 与网络」填一次热点名（`YD…ICM`）和密码，存成预设；系统里先手动加入该热点一次，让 iOS 记住（之后靠近会自动回连）；
-3. 「诊断与实验 → 雅迪仪表自动启动」打开 **连上雅迪 Wi-Fi 自动启动** 和 **后台待命**；
+3. 「输出设置 → 雅迪 5 寸 → 连上 Wi-Fi 自动启动」打开 **连上雅迪 Wi-Fi 自动启动** 和 **后台待命**；
 4. 需要的话点 **立即探测并启动** 现场验证一次。
 
 工作方式：
@@ -41,6 +42,27 @@ iOS 不允许第三方 App 因为「连上某个 Wi-Fi」被系统拉起。能�
 1. App 在前台 —— 直接自动启动；
 2. App 在后台待命 —— 自动启动；
 3. App 被系统清掉 —— 用「快捷指令 → 自动化 → Wi-Fi → 连接到仪表热点 → 打开 URL `carwithin://yadea-autostart`」，`SceneDelegate` 收到后冷启动并立刻探测一次。
+
+## MFi 配件身份
+
+这个 App 的每一种输出都是「在本机拉起 CarPlay，再把画面转发给仪表」，iPhone 在 iAP2/SAP 认证里是**被当作配件**的一方，所以必须出示一份 Apple 签发的 MFi 配件证书链 + 对应私钥（`certificate.p7b` / `leaf.cer` / `private.x963`）。这份材料不能进源码仓库（`AccessoryIdentity.swift` 里也写明 no identity is embedded in this source file），只能打包时从一份能用的包里拷进去。
+
+缺了它会怎样：启动后状态显示「尚未导入有效的 MFi 身份」，`启动本机 CarPlay` 按钮是灰的——不是 Wi-Fi 或协议的问题。
+
+打包时补身份（三条路任选）：
+
+```bash
+# A. 直接修一个已经编好的 unsigned IPA（最省事，改动只发生在包里）
+./scripts/embed-identity.sh 你的包.ipa 带身份的包.ipa
+# 产物：你的包-mfi.ipa，重签后安装
+
+# B. 手工拷：解包后把三个文件放进 Payload/*.app/ 再压回去
+# C. 让 CI 干：工作流的 Package IPA 步骤会自动从 IDENTITY_IPA 里取
+```
+
+`IDENTITY_IPA` 原来指向的短链已失效（404），现在改为指向本仓库第一个成功构建的 Release 资产；该步骤也改成缺任一文件就直接失败，避免再发出「能装但用不了」的包。
+
+装好之后如果还是缺身份：0004 之后可以直接把三个文件放进 App 的 Documents（开了文件共享，「文件」App › 我的 iPhone › CarWithin 可见），下次启动会自动导入并写进 Keychain。Keychain 条目名是固定的 `local.tds.carkit.mfi-identity`，所以同一台设备上装过一次带身份的包，之后只要签名主体不变，换包也不用重新导入。
 
 ## 状态
 

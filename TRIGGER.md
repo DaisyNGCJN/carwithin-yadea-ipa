@@ -9,3 +9,4 @@
 - #6：嵌入 certificate.p7b / leaf.cer / private.x963 后成功（实车报「报文头不匹配：59 44 4C」）
 - #7：接受 ``YDL`` 与 ``YD<`` 两种报文头（patches/0002-magic-variants.patch）
 - #8：连上雅迪热点自动启动本机 CarPlay 并投屏；0x10 握手按次重试；carwithin://yadea-autostart 供快捷指令拉起（patches/0003-yadea-wifi-autostart.patch）
+- #9：自动启动开关挪到「输出设置 → 雅迪 5 寸」；身份文件缺失可在 App 的 Documents 手动导入（0004）；工作流改用可下载的 IDENTITY_IPA 并缺文件即失败
