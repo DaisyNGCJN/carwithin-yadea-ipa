@@ -24,7 +24,9 @@ env:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Intel (x86_64) 构建机。macos-13 已于 2025-12-04 退役，官方替代是 macos-15-intel，
+    # 该标签可用到 2027 年 8 月（之后 Actions 不再提供 x86_64 macOS）。
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

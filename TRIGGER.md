@@ -11,3 +11,4 @@
 - #8：连上雅迪热点自动启动本机 CarPlay 并投屏；0x10 握手按次重试；carwithin://yadea-autostart 供快捷指令拉起（patches/0003-yadea-wifi-autostart.patch）
 - #9：自动启动开关挪到「输出设置 → 雅迪 5 寸」；身份文件缺失可在 App 的 Documents 手动导入（0004）；工作流改用可下载的 IDENTITY_IPA 并缺文件即失败
 - #10：新增 carwithin://yadea-stop，配蓝牙断开/离开位置自动化下车停投屏；60 秒冷却 + 后台待命暂停（patches/0005-yadea-stop-intent.patch）
+- #11：构建机从 macos-latest（arm64）换成 macos-15-intel（x86_64）；macos-13 已于 2025-12-04 退役，macos-15-intel 是官方 Intel 替代标签，可用到 2027-08
